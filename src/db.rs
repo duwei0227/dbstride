@@ -62,17 +62,19 @@ pub enum Action {
     Transaction(TransactionAction),
 }
 
+#[derive(Clone, Copy)]
 pub enum TransactionAction {
     Commit,
     Rollback,
     SetAutocommit(bool),
+    CommitAndEnable,
 }
 
 pub enum Update {
     Columns(Vec<String>),
     Rows(Vec<Row>),
     Finished {
-        result: Result<Outcome, String>,
+        result: Result<Outcome, Failure>,
         connected: bool,
     },
 }
@@ -88,6 +90,58 @@ pub struct Outcome {
     pub database: Option<String>,
     pub transaction: Option<bool>,
     pub autocommit: Option<bool>,
+    pub affected_rows: Option<u64>,
+    pub truncated: bool,
+}
+
+pub struct Failure {
+    pub summary: String,
+    pub detail: String,
+    pub hint: Option<&'static str>,
+}
+
+impl From<&str> for Failure {
+    fn from(summary: &str) -> Self {
+        Self {
+            summary: summary.into(),
+            detail: summary.into(),
+            hint: None,
+        }
+    }
+}
+
+impl From<anyhow::Error> for Failure {
+    fn from(error: anyhow::Error) -> Self {
+        if let Some(mysql_async::Error::Server(server)) = error.downcast_ref::<mysql_async::Error>()
+        {
+            let missing_database = server.code == 1046;
+            return Self {
+                summary: if missing_database {
+                    "未选择数据库".into()
+                } else {
+                    server.message.clone()
+                },
+                detail: format!(
+                    "MySQL {} · SQLSTATE {}\n{}",
+                    server.code, server.state, server.message
+                ),
+                hint: missing_database.then_some("执行 USE 库名，或在 SQL 中使用 库名.表名。"),
+            };
+        }
+        let summary = error.to_string();
+        let detail = format!("{error:#}");
+        Self {
+            summary,
+            detail,
+            hint: None,
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.detail)
+    }
 }
 
 pub struct Event {
@@ -209,7 +263,7 @@ impl Worker {
                     match result {
                         Ok(result) => {
                             if result.as_ref().err().is_some_and(fatal) { session = None; }
-                            result.map_err(|error| format!("{error:#}"))
+                            result.map_err(Failure::from)
                         }
                         Err(_) => { session = None; Err("已超时，客户端停止等待。会话已断开，执行结果可能未知".into()) }
                     }
@@ -348,6 +402,9 @@ async fn mysql_transaction(conn: &mut Conn, action: TransactionAction) -> Result
         TransactionAction::Commit => ("COMMIT AND NO CHAIN NO RELEASE", "事务已提交"),
         TransactionAction::Rollback => ("ROLLBACK AND NO CHAIN NO RELEASE", "事务已回滚"),
         TransactionAction::SetAutocommit(false) => ("SET SESSION autocommit = 0", "自动提交已关闭"),
+        TransactionAction::CommitAndEnable => {
+            ("SET SESSION autocommit = 1", "事务已提交，自动提交已开启")
+        }
         TransactionAction::SetAutocommit(true) => {
             // Refresh the server flags without starting a table transaction.
             conn.query_drop("DO 0").await?;
@@ -487,6 +544,7 @@ async fn mysql_preview(
     };
     Ok(Outcome {
         message,
+        truncated: more && key.is_none(),
         next: if more { last } else { None },
         ..Outcome::default()
     })
@@ -510,6 +568,7 @@ async fn mysql_query<P: Into<mysql_async::Params>>(
         result.drop_result().await?;
         return Ok(Outcome {
             message: format!("受影响 {affected} 行"),
+            affected_rows: Some(affected),
             ..Outcome::default()
         });
     }
@@ -538,6 +597,7 @@ async fn mysql_query<P: Into<mysql_async::Params>>(
         } else {
             format!("{count} 行")
         },
+        truncated: more,
         ..Outcome::default()
     })
 }
@@ -775,6 +835,7 @@ impl RedisSession {
             } else {
                 format!("{count} 条")
             },
+            truncated: count > limit,
             database: (verb == "SELECT").then(|| args.first().cloned()).flatten(),
             ..Outcome::default()
         })

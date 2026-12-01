@@ -1,11 +1,11 @@
 //! Optional tests against disposable local database instances.
 use dbstride::{
     config::{Driver, Password, Profile},
-    db::{Action, Grid, Object, Outcome, TransactionAction, Update, Worker},
+    db::{Action, Failure, Grid, Object, Outcome, TransactionAction, Update, Worker},
 };
 use std::{env, time::Duration};
 
-type Reply = (Result<Outcome, String>, Grid, bool);
+type Reply = (Result<Outcome, Failure>, Grid, bool);
 
 fn run(
     worker: &mut Worker,
@@ -139,12 +139,67 @@ fn mysql_live() {
         TransactionAction::SetAutocommit(true),
     );
     assert!(denied.2);
-    assert!(denied.0.err().unwrap().contains("请先提交或回滚"));
+    assert!(denied.0.err().unwrap().summary.contains("请先提交或回滚"));
     assert_eq!(observe(&mut worker, ""), "0");
     let (committed, _) = success(transact(&mut worker, &profile, TransactionAction::Commit));
     assert_eq!(committed.transaction, Some(false));
     assert_eq!(committed.autocommit, Some(false));
     assert_eq!(observe(&mut worker, ""), "31");
+
+    let (pending, _) = success(sql(
+        &mut worker,
+        &format!("INSERT INTO {table} (id) VALUES (102)"),
+    ));
+    assert_eq!(pending.affected_rows, Some(1));
+    assert_eq!(observe(&mut worker, "WHERE id=102"), "0");
+    let (enabled, _) = success(transact(
+        &mut worker,
+        &profile,
+        TransactionAction::CommitAndEnable,
+    ));
+    assert_eq!(enabled.autocommit, Some(true));
+    assert_eq!(enabled.transaction, Some(false));
+    assert_eq!(observe(&mut worker, "WHERE id=102"), "1");
+    success(sql(
+        &mut worker,
+        &format!("DELETE FROM {table} WHERE id=102"),
+    ));
+    assert_eq!(
+        success(transact(
+            &mut worker,
+            &profile,
+            TransactionAction::SetAutocommit(false)
+        ))
+        .0
+        .autocommit,
+        Some(false)
+    );
+
+    let without_database = Profile {
+        name: "smoke-no-db".into(),
+        database: String::new(),
+        ..profile.clone()
+    };
+    success(run(
+        &mut worker,
+        &without_database,
+        Some(&password),
+        Action::Connect,
+        20,
+        5,
+    ));
+    let (error, _, _) = run(
+        &mut worker,
+        &without_database,
+        None,
+        Action::Sql(format!("SELECT * FROM {table}")),
+        20,
+        5,
+    );
+    let error = error.err().unwrap();
+    assert_eq!(error.summary, "未选择数据库");
+    assert!(error.detail.contains("MySQL 1046 · SQLSTATE 3D000"));
+    assert!(error.hint.is_some());
     let (catalog, _) = success(run(&mut worker, &profile, None, Action::Objects, 20, 5));
     assert!(catalog.objects.unwrap().contains(&object));
     let (structure, _) = success(run(
@@ -224,7 +279,7 @@ fn mysql_live() {
         20,
         1,
     );
-    assert!(deadline.0.err().unwrap().contains("已超时"));
+    assert!(deadline.0.err().unwrap().summary.contains("已超时"));
     assert!(!deadline.2);
     assert_eq!(observe(&mut worker, "WHERE id=101"), "0");
     let (reconnected, _) = success(run(
@@ -247,7 +302,7 @@ fn mysql_live() {
     );
     pending.cancel();
     let cancelled = collect(&worker, pending.id);
-    assert!(cancelled.0.err().unwrap().contains("停止等待"));
+    assert!(cancelled.0.err().unwrap().summary.contains("停止等待"));
     assert!(!cancelled.2);
 }
 
@@ -324,6 +379,7 @@ fn redis_live() {
                 .0
                 .err()
                 .unwrap()
+                .summary
                 .contains("DB 0")
         );
         let cross = command(&mut worker, "MGET {one}:a {two}:b".into());

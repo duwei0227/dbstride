@@ -3,7 +3,10 @@ use crossterm::event::{
 };
 use dbstride::{
     config::{self, Config, Driver, Password, Profile},
-    db::{Action, Grid, Object, Outcome, Pending, Structure, TransactionAction, Update, Worker},
+    db::{
+        Action, Failure, Grid, Object, Outcome, Pending, Structure, TransactionAction, Update,
+        Worker,
+    },
     query,
 };
 use ratatui::layout::Rect;
@@ -46,8 +49,11 @@ pub enum Click {
     Edit,
     Manage,
     Run,
-    Transaction,
-    TransactionItem(usize),
+    Autocommit,
+    ConfirmAutocommit,
+    Commit,
+    Rollback,
+    ErrorDetails,
     Stop,
     Complete,
     Limit,
@@ -113,6 +119,20 @@ pub struct Preview {
     pub page_size: usize,
 }
 
+pub struct Receipt {
+    pub affected: u64,
+    pub state: ReceiptState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptState {
+    Complete,
+    Pending,
+    Committed,
+    RolledBack,
+    Unknown,
+}
+
 pub struct View {
     pub editor: TextArea<'static>,
     pub grid: Grid,
@@ -126,6 +146,9 @@ pub struct View {
     pub limit: usize,
     pub timeout: u64,
     pub status: String,
+    pub receipt: Option<Receipt>,
+    pub error: Option<Failure>,
+    pub truncated: bool,
     pub preview: Option<Preview>,
     pub more_keys: bool,
     pub prefix: String,
@@ -140,6 +163,9 @@ impl Default for View {
         Self {
             editor,
             grid: Grid::default(),
+            receipt: None,
+            error: None,
+            truncated: false,
             cursor: Cursor::default(),
             objects: Vec::new(),
             expanded: HashSet::new(),
@@ -175,7 +201,9 @@ pub enum Modal {
     },
     Detail(Detail),
     Manage(usize),
-    Transaction(usize),
+    EnableAutocommit {
+        confirm: bool,
+    },
     Confirm(Confirmation),
     Filter(String),
     Help,
@@ -509,7 +537,7 @@ enum Purpose {
     Disconnect,
     Objects,
     Query,
-    Transaction,
+    Transaction(TransactionAction),
     Preview,
     Structure(Object),
     Scan,
@@ -662,7 +690,10 @@ impl App {
         if matches!(purpose, Purpose::Query | Purpose::Preview | Purpose::Scan) {
             view.grid = Grid::default();
             view.cursor = Cursor::default();
+            view.receipt = None;
+            view.truncated = false;
         }
+        view.error = None;
         view.status = match purpose {
             Purpose::Connect => "正在连接…",
             Purpose::Objects => "正在读取对象…",
@@ -716,12 +747,12 @@ impl App {
         updated
     }
 
-    fn finish(&mut self, job: Job, result: Result<Outcome, String>, connected: bool) {
+    fn finish(&mut self, job: Job, result: Result<Outcome, Failure>, connected: bool) {
         if matches!(job.purpose, Purpose::Test) {
             if let Some(Modal::Form(form)) = &mut self.modal {
                 form.notice = result
                     .map(|response| response.message)
-                    .unwrap_or_else(|error| error);
+                    .unwrap_or_else(|error| error.to_string());
             }
             return;
         }
@@ -739,17 +770,22 @@ impl App {
             view.autocommit = false;
             view.objects.clear();
             view.more_keys = false;
+            if let Some(receipt) = &mut view.receipt
+                && receipt.state == ReceiptState::Pending
+            {
+                receipt.state = ReceiptState::Unknown;
+            }
             if let Some(preview) = &mut view.preview {
                 preview.next = None;
             }
         }
         match result {
-            Err(error) => {
-                view.status = if had_transaction && !connected {
-                    format!("{error} · 事务会话已丢失")
-                } else {
-                    error
-                };
+            Err(mut error) => {
+                if had_transaction && !connected {
+                    error.summary.push_str(" · 事务会话已丢失");
+                }
+                view.status.clone_from(&error.summary);
+                view.error = Some(error);
                 if matches!(job.purpose, Purpose::Preview)
                     && let Some(preview) = &mut view.preview
                 {
@@ -793,6 +829,33 @@ impl App {
                 }
                 if let Some(state) = outcome.autocommit {
                     view.autocommit = state;
+                }
+                if let Some(affected) = outcome.affected_rows {
+                    let state = if view.transaction {
+                        ReceiptState::Pending
+                    } else if affected > 0 {
+                        ReceiptState::Committed
+                    } else {
+                        ReceiptState::Complete
+                    };
+                    view.receipt = Some(Receipt { affected, state });
+                } else if let Purpose::Transaction(action) = job.purpose
+                    && let Some(receipt) = &mut view.receipt
+                    && receipt.state == ReceiptState::Pending
+                {
+                    match action {
+                        TransactionAction::Commit | TransactionAction::CommitAndEnable => {
+                            receipt.state = ReceiptState::Committed
+                        }
+                        TransactionAction::Rollback => receipt.state = ReceiptState::RolledBack,
+                        TransactionAction::SetAutocommit(_) => {}
+                    }
+                }
+                if matches!(
+                    job.purpose,
+                    Purpose::Query | Purpose::Preview | Purpose::Scan
+                ) {
+                    view.truncated = outcome.truncated;
                 }
                 if matches!(job.purpose, Purpose::Preview)
                     && let Some(preview) = &mut view.preview
@@ -1234,6 +1297,9 @@ impl App {
                 view.expanded.clear();
                 view.preview = None;
                 view.grid = Grid::default();
+                view.receipt = None;
+                view.error = None;
+                view.truncated = false;
                 view.cursor = Cursor::default();
                 view.database = None;
                 view.more_keys = false;
@@ -1327,19 +1393,6 @@ impl App {
         ]
     }
 
-    pub fn transaction_items(&self) -> [&'static str; 3] {
-        let autocommit = self.view().is_some_and(|view| view.autocommit);
-        [
-            "提交",
-            "回滚",
-            if autocommit {
-                "关闭自动提交"
-            } else {
-                "开启自动提交"
-            },
-        ]
-    }
-
     pub fn transaction_available(&self) -> bool {
         !self.busy()
             && self
@@ -1348,17 +1401,37 @@ impl App {
             && self.view().is_some_and(|view| view.connected)
     }
 
-    fn execute_transaction(&mut self, index: usize) {
+    fn execute_transaction(&mut self, action: TransactionAction) {
+        if self.transaction_available() {
+            self.start(Action::Transaction(action), Purpose::Transaction(action));
+        }
+    }
+
+    fn toggle_autocommit(&mut self) {
         if !self.transaction_available() {
             return;
         }
-        let action = match index {
-            0 => TransactionAction::Commit,
-            1 => TransactionAction::Rollback,
-            2 => TransactionAction::SetAutocommit(!self.view().is_some_and(|view| view.autocommit)),
-            _ => return,
+        self.completion = None;
+        let Some(view) = self.view() else {
+            return;
         };
-        self.start(Action::Transaction(action), Purpose::Transaction);
+        if !view.autocommit && view.transaction {
+            self.modal = Some(Modal::EnableAutocommit { confirm: false });
+        } else {
+            self.execute_transaction(TransactionAction::SetAutocommit(!view.autocommit));
+        }
+    }
+
+    fn open_error_details(&mut self) {
+        if let Some(error) = self.view().and_then(|view| view.error.as_ref()) {
+            self.modal = Some(Modal::Detail(Detail {
+                title: "错误详情".into(),
+                raw: error.detail.clone(),
+                json: None,
+                formatted: false,
+                scroll: 0,
+            }));
+        }
     }
 
     fn execute_manage(&mut self, selected: usize) {
@@ -1602,7 +1675,7 @@ impl App {
                 Some(Click::Filter)
             }
             KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                Some(Click::Transaction)
+                Some(Click::Autocommit)
             }
             KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(Click::Collapse)
@@ -1653,6 +1726,16 @@ impl App {
                     KeyCode::Right => self.move_results(0, 1),
                     KeyCode::PageUp => self.move_results(-page, 0),
                     KeyCode::PageDown => self.move_results(page, 0),
+                    KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.open_error_details()
+                    }
+                    KeyCode::Enter
+                        if self.view().is_some_and(|view| {
+                            view.error.is_some() && view.grid.rows.is_empty()
+                        }) =>
+                    {
+                        self.open_error_details()
+                    }
                     KeyCode::Enter => {
                         if let Some(view) = self.view() {
                             self.open_detail(view.cursor.row, view.cursor.col);
@@ -1752,17 +1835,20 @@ impl App {
                 }
                 self.modal = Some(Modal::Manage(selected));
             }
-            Modal::Transaction(mut selected) => {
+            Modal::EnableAutocommit { mut confirm } => {
                 match key.code {
                     KeyCode::Enter => {
-                        self.execute_transaction(selected);
+                        if confirm {
+                            self.execute_transaction(TransactionAction::CommitAndEnable);
+                        }
                         return;
                     }
-                    KeyCode::Up => selected = selected.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % 3,
+                    KeyCode::Left => confirm = false,
+                    KeyCode::Right => confirm = true,
+                    KeyCode::Tab | KeyCode::BackTab => confirm = !confirm,
                     _ => {}
                 }
-                self.modal = Some(Modal::Transaction(selected));
+                self.modal = Some(Modal::EnableAutocommit { confirm });
             }
             Modal::Confirm(target) => {
                 if key.code == KeyCode::Enter || key.code == KeyCode::Char('y') {
@@ -1823,9 +1909,11 @@ impl App {
                     self.modal = None;
                     self.execute_manage(index);
                 }
-                Click::TransactionItem(index) => {
+                Click::ConfirmAutocommit
+                    if matches!(self.modal, Some(Modal::EnableAutocommit { .. })) =>
+                {
                     self.modal = None;
-                    self.execute_transaction(index);
+                    self.execute_transaction(TransactionAction::CommitAndEnable);
                 }
                 Click::Format | Click::Raw => {
                     if let Some(Modal::Detail(detail)) = &mut self.modal {
@@ -1858,10 +1946,10 @@ impl App {
                 }
             }
             Click::Run => self.run(),
-            Click::Transaction if self.transaction_available() => {
-                self.completion = None;
-                self.modal = Some(Modal::Transaction(0));
-            }
+            Click::Autocommit => self.toggle_autocommit(),
+            Click::Commit => self.execute_transaction(TransactionAction::Commit),
+            Click::Rollback => self.execute_transaction(TransactionAction::Rollback),
+            Click::ErrorDetails => self.open_error_details(),
             Click::Stop => {
                 if let Some(job) = &mut self.job {
                     job.pending.cancel();

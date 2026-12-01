@@ -1,4 +1,6 @@
-use crate::app::{App, Click, Confirmation, Detail, Field, Focus, Form, Modal, SidebarItem, View};
+use crate::app::{
+    App, Click, Confirmation, Detail, Field, Focus, Form, Modal, ReceiptState, SidebarItem, View,
+};
 use dbstride::{
     config::Driver,
     db::{Grid, Object, Row, Structure},
@@ -18,6 +20,11 @@ use unicode_width::UnicodeWidthStr;
 const ACCENT: Color = Color::Cyan;
 const DIM: Color = Color::Gray;
 const INPUT_BACKGROUND: Color = Color::Indexed(236);
+const RESULT_HEADER: Style = Style::new()
+    .fg(ACCENT)
+    .bg(INPUT_BACKGROUND)
+    .add_modifier(Modifier::BOLD);
+const RESULT_STRIPE: Style = Style::new().fg(Color::White).bg(Color::Indexed(235));
 const SELECTED: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
 type Hits = Vec<(Rect, Click)>;
 
@@ -266,17 +273,8 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             } else {
                 ""
             };
-            let autocommit = if view.connected && profile.driver == Driver::Mysql {
-                if view.autocommit {
-                    " · 自动提交：开"
-                } else {
-                    " · 自动提交：关"
-                }
-            } else {
-                ""
-            };
             format!(
-                "{} / {context}{mode}{autocommit}{}",
+                "{} / {context}{mode}{}",
                 profile.name,
                 if view.transaction {
                     " · 事务中"
@@ -296,28 +294,33 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         Constraint::Length(1),
     ])
     .areas(inside);
+    let left = if driver == Some(Driver::Mysql) {
+        let checked = app.view().is_some_and(|view| view.autocommit);
+        button_right(
+            frame,
+            heading,
+            if checked {
+                "[x] 自动提交"
+            } else {
+                "[ ] 自动提交"
+            },
+            app.transaction_available(),
+            false,
+            Click::Autocommit,
+            hits,
+        )
+    } else {
+        heading
+    };
     let left = button_right(
         frame,
-        heading,
+        left,
         "停止等待",
         app.cancellable(),
         false,
         Click::Stop,
         hits,
     );
-    let left = if driver == Some(Driver::Mysql) {
-        button_right(
-            frame,
-            left,
-            "事务",
-            app.transaction_available(),
-            false,
-            Click::Transaction,
-            hits,
-        )
-    } else {
-        left
-    };
     let left = button_right(
         frame,
         left,
@@ -468,14 +471,15 @@ fn draw_results(
     ready: bool,
     hits: &mut Hits,
 ) {
-    let border = panel("结果", focused);
+    let border = panel("", focused);
     let inside = border.inner(area);
     frame.render_widget(border, area);
-    let has_pages = view.preview.is_some() || view.more_keys;
-    let [heading, body, pages] = Layout::vertical([
+    let has_footer =
+        view.error.is_none() && (view.preview.is_some() || view.more_keys || view.truncated);
+    let [heading, body, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(u16::from(has_pages)),
+        Constraint::Length(u16::from(has_footer)),
     ])
     .areas(inside);
     let title = view
@@ -487,61 +491,33 @@ fn draw_results(
         .width
         .saturating_sub(action_width)
         .min((title.width() + 1) as u16);
-    let title_area = Rect {
-        width: title_width,
-        ..heading
-    };
     frame.render_widget(
         Line::styled(
-            query::preview(&title, usize::from(title_area.width)),
+            query::preview(&title, usize::from(title_width)),
             Style::default().add_modifier(Modifier::BOLD),
         ),
-        title_area,
+        Rect {
+            width: title_width,
+            ..heading
+        },
     );
-    let remainder = right_of(heading, title_width);
-    let remaining = if view.preview.is_some() {
+    if view.preview.is_some() {
         button(
             frame,
-            remainder,
+            right_of(heading, title_width),
             "表结构",
             view.connected && ready,
             false,
             Click::Structure,
             hits,
-        )
-    } else {
-        remainder
-    };
-    frame.render_widget(
-        Line::from(query::preview(&view.status, usize::from(remaining.width))).right_aligned(),
-        remaining,
-    );
-    if has_pages {
-        let mut left = pages;
-        if let Some(preview) = &view.preview {
-            let start = (preview.pages.len().saturating_sub(1)) * preview.page_size + 1;
-            let label = if view.grid.rows.is_empty() {
-                format!("第 {} 页", preview.pages.len())
-            } else {
-                format!(
-                    "第 {} 页 · {}–{} 行",
-                    preview.pages.len(),
-                    start,
-                    start + view.grid.rows.len() - 1
-                )
-            };
-            if ready && view.connected && preview.next.is_some() {
-                left = button_right(frame, left, "下一页", true, false, Click::Next, hits);
-            }
-            if ready && view.connected && preview.pages.len() > 1 {
-                left = button_right(frame, left, "上一页", true, false, Click::Previous, hits);
-            }
-            frame.render_widget(
-                Line::raw(query::preview(&label, usize::from(left.width))),
-                left,
-            );
-        } else if view.more_keys {
-            button_right(
+        );
+    }
+
+    if has_footer {
+        let mut left = footer;
+        let page = view.preview.as_ref();
+        if page.is_some_and(|preview| preview.next.is_some()) || view.more_keys {
+            left = button_right(
                 frame,
                 left,
                 "下一页",
@@ -551,8 +527,176 @@ fn draw_results(
                 hits,
             );
         }
+        if page.is_some_and(|preview| preview.pages.len() > 1) {
+            left = button_right(
+                frame,
+                left,
+                "上一页",
+                ready && view.connected,
+                false,
+                Click::Previous,
+                hits,
+            );
+        }
+        let mut label = page.map_or_else(String::new, |preview| {
+            format!("第 {} 页", preview.pages.len())
+        });
+        if view.truncated {
+            if !label.is_empty() {
+                label.push_str(" · ");
+            }
+            label.push_str("结果已截断");
+        }
+        frame.render_widget(
+            Line::raw(query::preview(&label, usize::from(left.width))),
+            left,
+        );
     }
-    draw_grid(frame, &view.grid, &mut view.cursor, body, focused, hits);
+
+    let pending = view
+        .receipt
+        .as_ref()
+        .is_some_and(|receipt| receipt.state == ReceiptState::Pending);
+    if let Some(error) = &view.error {
+        if body.is_empty() {
+            return;
+        }
+        let (error_area, partial) = if !view.grid.rows.is_empty() && body.height >= 5 {
+            let [error, grid] =
+                Layout::vertical([Constraint::Length(3), Constraint::Min(2)]).areas(body);
+            (error, grid)
+        } else {
+            (body, Rect::default())
+        };
+        let [content, actions] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(u16::from(error_area.height > 1)),
+        ])
+        .areas(error_area);
+        let mut text = vec![Line::styled(
+            query::safe_text(&error.summary, false),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )];
+        if let Some(hint) = error.hint {
+            text.push(Line::styled(hint, Style::default().fg(DIM)));
+        }
+        frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), content);
+        let remaining = button(
+            frame,
+            actions,
+            "错误详情",
+            true,
+            false,
+            Click::ErrorDetails,
+            hits,
+        );
+        if pending {
+            draw_transaction_actions(frame, remaining, ready && view.connected, hits);
+        }
+        draw_grid(frame, &view.grid, &mut view.cursor, partial, focused, hits);
+    } else if let Some(receipt) = &view.receipt {
+        let summary = match receipt.state {
+            ReceiptState::Complete => "执行成功",
+            ReceiptState::Pending => "写入成功 · 待提交",
+            ReceiptState::Committed => "写入成功 · 已提交",
+            ReceiptState::RolledBack => "写入已回滚",
+            ReceiptState::Unknown => "事务结果未知",
+        };
+        frame.render_widget(
+            Line::styled(summary, Style::default().fg(ACCENT)),
+            line_area(body, 0),
+        );
+        if !matches!(
+            receipt.state,
+            ReceiptState::RolledBack | ReceiptState::Unknown
+        ) {
+            frame.render_widget(
+                Line::styled(
+                    format!("影响 {} 行", receipt.affected),
+                    Style::default().fg(DIM),
+                ),
+                line_area(body, 1),
+            );
+        }
+        if pending {
+            draw_transaction_actions(frame, line_area(body, 2), ready && view.connected, hits);
+        }
+    } else if view.grid.columns.is_empty() {
+        frame.render_widget(
+            Paragraph::new(query::safe_text(&view.status, false)).wrap(Wrap { trim: false }),
+            body,
+        );
+    } else if view.grid.rows.is_empty() {
+        let [header, empty] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(body);
+        draw_grid(frame, &view.grid, &mut view.cursor, header, focused, hits);
+        let message = if ready {
+            "没有匹配的数据"
+        } else {
+            "正在读取结果…"
+        };
+        frame.render_widget(Line::styled(message, Style::default().fg(DIM)), empty);
+    } else if ready && view.grid.columns.len() == 1 && view.grid.rows.len() == 1 && !view.truncated
+    {
+        draw_scalar(frame, &view.grid, body, focused, hits);
+    } else {
+        draw_grid(frame, &view.grid, &mut view.cursor, body, focused, hits);
+    }
+}
+
+fn draw_transaction_actions(frame: &mut Frame, area: Rect, ready: bool, hits: &mut Hits) {
+    let remaining = button(frame, area, "提交", ready, false, Click::Commit, hits);
+    button(
+        frame,
+        remaining,
+        "回滚",
+        ready,
+        false,
+        Click::Rollback,
+        hits,
+    );
+}
+
+fn draw_scalar(frame: &mut Frame, grid: &Grid, area: Rect, focused: bool, hits: &mut Hits) {
+    if area.is_empty() {
+        return;
+    }
+    let value = grid.rows[0]
+        .first()
+        .and_then(Option::as_deref)
+        .unwrap_or("NULL");
+    let field_width =
+        (grid.columns[0].width().clamp(10, 24) as u16).min(area.width.saturating_sub(1) / 2);
+    let value_width = (query::preview(value, 26).width().clamp(8, 26) as u16)
+        .min(area.width.saturating_sub(field_width + 1));
+    let header = TableRow::new(["字段", "值"]).style(RESULT_HEADER);
+    let value_style = if focused {
+        SELECTED
+    } else {
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+    };
+    let row = TableRow::new([
+        Cell::from(query::preview(&grid.columns[0], usize::from(field_width))),
+        Cell::from(query::preview(value, usize::from(value_width))).style(value_style),
+    ]);
+    frame.render_widget(
+        Table::new(
+            [row],
+            [
+                Constraint::Length(field_width),
+                Constraint::Length(value_width),
+            ],
+        )
+        .header(header)
+        .column_spacing(1),
+        area,
+    );
+    if area.height >= 2 {
+        hits.push((
+            Rect::new(area.x + field_width + 1, area.y + 1, value_width, 1),
+            Click::Detail(0, 0),
+        ));
+    }
 }
 
 fn draw_grid(
@@ -601,10 +745,7 @@ fn draw_grid(
         .iter()
         .skip(cursor.left)
         .zip(&layout)
-        .map(|(name, width)| {
-            Cell::from(query::preview(name, usize::from(*width)))
-                .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
-        });
+        .map(|(name, width)| Cell::from(query::preview(name, usize::from(*width))));
     let rows = grid
         .rows
         .iter()
@@ -635,12 +776,17 @@ fn draw_grid(
                         .style(style)
                 })
                 .collect::<Vec<_>>();
-            TableRow::new(cells)
+            let style = if row % 2 == 1 {
+                RESULT_STRIPE
+            } else {
+                Style::default()
+            };
+            TableRow::new(cells).style(style)
         })
         .collect::<Vec<_>>();
     frame.render_widget(
         Table::new(rows, layout.iter().copied().map(Constraint::Length))
-            .header(TableRow::new(header))
+            .header(TableRow::new(header).style(RESULT_HEADER))
             .column_spacing(1),
         area,
     );
@@ -684,19 +830,32 @@ fn render_modal(frame: &mut Frame, app: &App, modal: &mut Modal, hits: &mut Hits
                 );
             }
         }
-        Modal::Transaction(selected) => {
-            let area = dialog(frame, 46, 8, "MySQL 事务", hits);
-            for (index, label) in app.transaction_items().into_iter().enumerate() {
-                button(
-                    frame,
-                    line_area(area, index as u16 + 1),
-                    label,
-                    true,
-                    index == *selected,
-                    Click::TransactionItem(index),
-                    hits,
-                );
-            }
+        Modal::EnableAutocommit { confirm } => {
+            let area = dialog(frame, 52, 8, "开启自动提交", hits);
+            let [description, actions] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+            frame.render_widget(
+                Paragraph::new("开启后，MySQL 会提交当前待处理的事务。").wrap(Wrap { trim: true }),
+                description,
+            );
+            let remaining = button_right(
+                frame,
+                actions,
+                "提交并开启",
+                true,
+                *confirm,
+                Click::ConfirmAutocommit,
+                hits,
+            );
+            button_right(
+                frame,
+                remaining,
+                "取消",
+                true,
+                !*confirm,
+                Click::Close,
+                hits,
+            );
         }
         Modal::Confirm(target) => {
             let title = match target {
@@ -723,7 +882,7 @@ fn render_modal(frame: &mut Frame, app: &App, modal: &mut Modal, hits: &mut Hits
         Modal::Help => {
             let area = dialog(frame, 72, 18, "快捷键", hits);
             frame.render_widget(Paragraph::new(
-                "Tab / Shift+Tab 切换区域\nF2 新建 · F3 编辑 · F4 连接 · F12 连接管理\nF5 执行当前语句/选区 · Esc 停止等待\nCtrl+T MySQL 事务\nCtrl+Space 补全 · ↑↓ 选择 · Enter/Tab 插入\nF6 切换行数上限 · F7 切换超时\nF8 表结构 · F9 下一页 · Shift+F9 上一页\nF11 刷新 MySQL 对象 · Ctrl+L 浏览 Redis 键\n方向键移动 · PgUp/PgDn 翻屏 · Enter 单元格详情\nCtrl+B 切换侧栏 · F10 退出")
+                "Tab / Shift+Tab 切换区域\nF2 新建 · F3 编辑 · F4 连接 · F12 连接管理\nF5 执行当前语句/选区 · Esc 停止等待\nCtrl+T 切换 MySQL 自动提交\nCtrl+Space 补全 · ↑↓ 选择 · Enter/Tab 插入\nF6 切换行数上限 · F7 切换超时\nF8 表结构 · F9 下一页 · Shift+F9 上一页\nF11 刷新 MySQL 对象 · Ctrl+L 浏览 Redis 键\n方向键移动 · PgUp/PgDn 翻屏 · Enter 单元格详情\nCtrl+B 切换侧栏 · F10 退出")
                 .wrap(Wrap { trim: false }), area);
         }
     }
@@ -1173,18 +1332,43 @@ mod editor_tests {
     use dbstride::config::{Config, Profile};
     use ratatui::{Terminal, backend::TestBackend};
 
-    #[test]
-    fn mysql_transaction_menu_is_next_to_execute_and_opens_with_ctrl_t() {
-        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-
+    fn test_app() -> App {
         let config = Config {
             connections: vec![Profile {
                 name: "mysql".into(),
                 ..Profile::default()
             }],
         };
-        let mut app = App::new(config, "connections.toml".into(), None).unwrap();
-        app.view_mut().unwrap().connected = true;
+        App::new(config, "connections.toml".into(), None).unwrap()
+    }
+
+    fn screen(terminal: &Terminal<TestBackend>) -> String {
+        let mut padding = 0;
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter_map(|cell| {
+                if padding > 0 {
+                    padding -= 1;
+                    return None;
+                }
+                let symbol = cell.symbol();
+                padding = symbol.width().saturating_sub(1);
+                Some(symbol)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mysql_autocommit_is_rightmost_and_confirms_pending_transactions() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = test_app();
+        let view = app.view_mut().unwrap();
+        view.connected = true;
+        view.transaction = true;
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let run = app
@@ -1193,29 +1377,97 @@ mod editor_tests {
             .find(|(_, action)| matches!(action, Click::Run))
             .unwrap()
             .0;
-        let transaction = app
+        let checkbox = app
             .hits
             .iter()
-            .find(|(_, action)| matches!(action, Click::Transaction))
+            .find(|(_, action)| matches!(action, Click::Autocommit))
             .unwrap()
             .0;
-        assert_eq!(run.y, transaction.y);
-        assert_eq!(run.right() + 1, transaction.x);
+        assert_eq!(run.y, checkbox.y);
+        assert_eq!(checkbox.right(), 99);
+        assert!(checkbox.x > run.right());
+        assert!(screen(&terminal).contains("[ ] 自动提交"));
 
         app.on_event(Event::Key(KeyEvent::new(
             KeyCode::Char('t'),
             KeyModifiers::CONTROL,
         )));
-        assert!(matches!(app.modal, Some(Modal::Transaction(0))));
-        assert_eq!(app.transaction_items(), ["提交", "回滚", "开启自动提交"]);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::EnableAutocommit { confirm: false })
+        ));
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        assert_eq!(
+        assert!(screen(&terminal).contains("提交并开启"));
+        app.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.modal.is_none());
+        assert!(!app.busy());
+        assert!(!app.view().unwrap().autocommit);
+    }
+
+    #[test]
+    fn outcomes_render_in_the_body_with_type_specific_layouts() {
+        use crate::app::Receipt;
+        use dbstride::db::Failure;
+
+        let mut app = test_app();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let view = app.view_mut().unwrap();
+        view.grid.columns = vec!["Database".into()];
+        view.grid.rows = vec![vec![Some("app".into())], vec![Some("sys".into())]];
+        view.status = "2 行".into();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let shown = screen(&terminal);
+        assert!(shown.contains("Database") && shown.contains("sys"));
+        assert!(!shown.contains("2 行"));
+
+        let view = app.view_mut().unwrap();
+        view.grid.columns = vec!["user_count".into()];
+        view.grid.rows = vec![vec![Some("42".into())]];
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let shown = screen(&terminal);
+        assert!(
+            shown.contains("字段")
+                && shown.contains("值")
+                && shown.contains("user_count")
+                && shown.contains("42")
+        );
+        assert!(
             app.hits
                 .iter()
-                .filter(|(_, action)| matches!(action, Click::TransactionItem(_)))
-                .count(),
-            3
+                .any(|(_, action)| matches!(action, Click::Detail(0, 0)))
         );
+
+        app.view_mut().unwrap().grid.rows.clear();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let shown = screen(&terminal);
+        assert!(shown.contains("user_count") && shown.contains("没有匹配的数据"));
+
+        let view = app.view_mut().unwrap();
+        view.connected = true;
+        view.receipt = Some(Receipt {
+            affected: 1,
+            state: ReceiptState::Pending,
+        });
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("写入成功 · 待提交"));
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Click::Rollback))
+        );
+
+        app.view_mut().unwrap().error = Some(Failure {
+            summary: "未选择数据库".into(),
+            detail: "MySQL 1046 · SQLSTATE 3D000\\nNo database selected".into(),
+            hint: Some("执行 USE 库名。"),
+        });
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let shown = screen(&terminal);
+        assert!(shown.contains("未选择数据库") && shown.contains("错误详情"));
+        assert!(!shown.contains("SQLSTATE"));
     }
 
     #[test]

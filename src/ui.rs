@@ -315,11 +315,21 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         Constraint::Length(1),
     ])
     .areas(inside);
-    let left = if driver == Some(Driver::Mysql) {
+    let mysql = driver == Some(Driver::Mysql);
+    let left = if mysql {
+        let left = button_right(
+            frame,
+            heading,
+            "清空",
+            app.view().is_some_and(|view| !view.editor.is_empty()),
+            false,
+            Click::ClearEditor,
+            hits,
+        );
         let checked = app.view().is_some_and(|view| view.autocommit);
         button_right(
             frame,
-            heading,
+            left,
             if checked {
                 "[x] 自动提交"
             } else {
@@ -333,24 +343,33 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
     } else {
         heading
     };
-    let left = button_right(
-        frame,
-        left,
-        "停止等待",
-        app.cancellable(),
-        false,
-        Click::Stop,
-        hits,
-    );
-    let left = button_right(
-        frame,
-        left,
-        "执行 F5",
-        connected && !busy,
-        true,
-        Click::Run,
-        hits,
-    );
+    let left = if mysql && left.width < 20 {
+        let (label, enabled, primary, action) = if busy {
+            ("停止", app.cancellable(), false, Click::Stop)
+        } else {
+            ("F5", connected, true, Click::Run)
+        };
+        button_right(frame, left, label, enabled, primary, action, hits)
+    } else {
+        let left = button_right(
+            frame,
+            left,
+            "停止等待",
+            app.cancellable(),
+            false,
+            Click::Stop,
+            hits,
+        );
+        button_right(
+            frame,
+            left,
+            "执行 F5",
+            connected && !busy,
+            true,
+            Click::Run,
+            hits,
+        )
+    };
     frame.render_widget(
         Line::styled(
             query::preview(&endpoint, usize::from(left.width)),
@@ -1499,7 +1518,7 @@ mod editor_tests {
     }
 
     #[test]
-    fn mysql_autocommit_is_rightmost_and_confirms_pending_transactions() {
+    fn mysql_autocommit_confirms_pending_transactions() {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
         let mut app = test_app();
@@ -1521,7 +1540,6 @@ mod editor_tests {
             .unwrap()
             .0;
         assert_eq!(run.y, checkbox.y);
-        assert_eq!(checkbox.right(), 99);
         assert!(checkbox.x > run.right());
         assert!(screen(&terminal).contains("[ ] 自动提交"));
 
@@ -1542,6 +1560,67 @@ mod editor_tests {
         assert!(app.modal.is_none());
         assert!(!app.busy());
         assert!(!app.view().unwrap().autocommit);
+    }
+
+    #[test]
+    fn clear_button_removes_sql_and_preserves_results_and_undo() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use tui_textarea::CursorMove;
+
+        let mut app = test_app();
+        let view = app.view_mut().unwrap();
+        view.connected = true;
+        view.transaction = true;
+        view.result.status = "previous result".into();
+        let sql = "SELECT '中文';\nSELECT 2;";
+        view.editor.insert_str(sql);
+        view.editor.start_selection();
+        view.editor.move_cursor(CursorMove::Back);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let checkbox = app
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Click::Autocommit))
+            .unwrap()
+            .0;
+        let clear_x = checkbox.right() + 1;
+        assert_eq!(
+            terminal.backend().buffer()[(clear_x + 1, checkbox.y)].symbol(),
+            "清"
+        );
+
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: clear_x,
+            row: checkbox.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.focus == Focus::Editor);
+        let view = app.view().unwrap();
+        assert!(view.editor.is_empty());
+        assert_eq!(view.result.status, "previous result");
+        assert!(view.transaction);
+        app.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(app.view().unwrap().editor.lines().join("\n"), sql);
+
+        let mut compact = Terminal::new(TestBackend::new(32, 12)).unwrap();
+        compact.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Click::Run))
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Click::ClearEditor))
+        );
     }
 
     #[test]

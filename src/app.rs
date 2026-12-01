@@ -52,6 +52,7 @@ pub enum Click {
     RunStatement,
     ResultTab(usize),
     Autocommit,
+    ClearEditor,
     ConfirmAutocommit,
     Commit,
     Rollback,
@@ -2119,6 +2120,21 @@ impl App {
             Click::RunStatement => self.run(true),
             Click::ResultTab(index) => self.select_result(index),
             Click::Autocommit => self.toggle_autocommit(),
+            Click::ClearEditor => {
+                if let Some(view) = self.view_mut() {
+                    let editor = &mut view.editor;
+                    // Select with cursor moves so long scripts are cleared in one undoable edit.
+                    editor.cancel_selection();
+                    editor.move_cursor(CursorMove::Bottom);
+                    editor.move_cursor(CursorMove::End);
+                    editor.start_selection();
+                    editor.move_cursor(CursorMove::Top);
+                    editor.move_cursor(CursorMove::Head);
+                    editor.delete_next_char();
+                    self.focus = Focus::Editor;
+                    self.completion = None;
+                }
+            }
             Click::Commit => self.execute_transaction(TransactionAction::Commit),
             Click::Rollback => self.execute_transaction(TransactionAction::Rollback),
             Click::ErrorDetails => self.open_error_details(),

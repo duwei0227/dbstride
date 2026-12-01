@@ -1,0 +1,71 @@
+# DBStride
+
+DBStride 是一个基于 Rust、clap 和 Ratatui 的 MySQL 与 Redis 终端客户端。Redis 支持单机和 Cluster。
+
+## 运行
+
+需要 Rust 1.89 或更高版本，以及支持 UTF-8 的交互式终端。在仓库目录执行：
+
+```sh
+cargo run --locked
+cargo run --locked -- --config ./connections.toml --connection local-mysql
+```
+
+也可用 `cargo install --locked --path .` 安装命令。使用 `dbstride --help` 查看 CLI 参数。
+
+按 `F2` 新建连接，`F5` 测试，`F2` 或 `Enter` 保存。保存后按 `F4` 连接。编辑连接使用 `F3`，断开、重连、清除凭据和删除连接在 `F12` 菜单中。
+
+## 连接配置
+
+默认使用系统用户配置目录中的 `dbstride/connections.toml`，例如 Linux 的 `~/.config/dbstride/connections.toml`。指定 `--config` 时，该文件也是界面保存的目标。示例：
+
+```toml
+[[connections]]
+name = "local-mysql"
+driver = "mysql"
+host = "127.0.0.1"
+port = 3306
+database = "app"
+username = "app_user"
+password_env = "DBSTRIDE_MYSQL_PASSWORD"
+
+[[connections]]
+name = "local-redis"
+driver = "redis"
+host = "127.0.0.1"
+port = 6379
+database = "0"
+
+[[connections]]
+name = "redis-cluster"
+driver = "redis"
+seeds = ["redis-1.example.test:6379", "redis-2.example.test:6379"]
+database = "0"
+username = "app"
+password_env = "DBSTRIDE_REDIS_PASSWORD"
+tls = true
+read_only = true
+```
+
+可在表单直接输入密码。默认只在当前程序会话内保留。开启「保存密码」后，TOML 只保存凭据引用，密码交由 Windows Credential Manager、macOS Keychain 或 Linux Secret Service 管理。无可用的系统凭据服务时，可关闭保存密码，使用本次会话密码或配置 `password_env`。TLS 默认校验证书与主机名，可额外配置 `ca_file`。客户端只读会拦截写命令，数据库账号权限仍由服务端授权。
+
+## 查询和浏览
+
+- **MySQL** 展开库后选择表或视图即可预览。表结构弹窗按列展示字段属性和索引。具有单列整数主键的表支持上一页和下一页。切换数据预览和翻页会保留 SQL 草稿。
+- **Redis** 用 `Ctrl+L` 按前缀浏览键、类型和 TTL，`F9` 继续扫描。集群按主节点扫描并显示节点，使用 DB 0，跨槽命令返回错误。扫描期间键空间变化可能造成重复或遗漏。
+- **查询编辑器** 用 `F5` 执行选区或光标所在的 SQL 语句／Redis 命令。一次提交一条 MySQL 语句。用 `Ctrl+Space` 补全 SQL 对象或 Redis 命令、参数和键。
+- **结果表格** 默认 20 行，可用 `F6` 在 20、50、100、200 之间切换。方向键移动单元格，`PgUp` / `PgDn` 翻屏，`Enter` 打开详情。JSON 支持格式化、高亮和原文切换。表头保持可见，所有列一起横向滚动。
+- **停止等待** 用 `Esc` 或编辑器右上的按钮。超时默认 5 秒，可用 `F7` 调整。停止等待或超时会断开当前会话并保留已收到的行。服务器是否已完成写入可能未知，重连开启新会话。
+- **窗口和退出** 用 `Tab` 切换侧栏、编辑器和结果区，`Ctrl+B` 折叠或展开侧栏。按 `F1` 查看全部快捷键，`F10` 退出。
+
+行数上限约束客户端保留和展示的结果。表预览会向 MySQL 发送带 `LIMIT` 的查询，任意 SQL 以原语义执行，超出上限的行会从协议流中丢弃。大型 Redis 回复仍由服务端生成，键浏览可用前缀和游标分批读取。
+
+## 验证
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+`tests/live.rs` 可连接本地一次性实例。MySQL 测试需要 `DBSTRIDE_TEST_MYSQL_PORT` 和 `DBSTRIDE_TEST_MYSQL_PASSWORD`，默认库和账号分别为 `app` 和 `root`。Redis 测试使用 `DBSTRIDE_TEST_REDIS_PORT` 或逗号分隔的 `DBSTRIDE_TEST_REDIS_SEEDS`。设置对应变量后，可运行 `cargo test --locked --test live mysql_live -- --ignored` 或 `cargo test --locked --test live redis_live -- --ignored`。

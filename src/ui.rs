@@ -1,0 +1,1023 @@
+use crate::app::{App, Click, Confirmation, Detail, Focus, Form, Modal, SidebarItem, View};
+use dbstride::{
+    config::Driver,
+    db::{Grid, Object, Row, Structure},
+    query,
+};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Cell, Clear, Paragraph, Row as TableRow, Table, Wrap},
+};
+use unicode_width::UnicodeWidthStr;
+
+const ACCENT: Color = Color::Cyan;
+const DIM: Color = Color::Gray;
+const SELECTED: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
+type Hits = Vec<(Rect, Click)>;
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    let mut hits = Vec::new();
+    if area.width < 32 || area.height < 12 {
+        frame.render_widget(
+            Paragraph::new("请扩大终端窗口 · F10 退出").wrap(Wrap { trim: true }),
+            area,
+        );
+        app.hits.clear();
+        return;
+    }
+    let [top, main, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(8),
+        Constraint::Length(2),
+    ])
+    .areas(area);
+    frame.render_widget(
+        Line::from(vec![
+            Span::styled(" dbstride ", SELECTED),
+            Span::raw(" F1 帮助 "),
+        ]),
+        top,
+    );
+    button_right(
+        frame,
+        top,
+        "侧栏 Ctrl+B",
+        true,
+        false,
+        Click::Collapse,
+        &mut hits,
+    );
+    let show_sidebar = app.sidebar && area.width >= 66;
+    if show_sidebar {
+        let [rail, query] = Layout::horizontal([
+            Constraint::Length((area.width / 4).clamp(20, 30)),
+            Constraint::Min(1),
+        ])
+        .areas(main);
+        sidebar(frame, app, rail, &mut hits);
+        draw_query(frame, app, query, &mut hits);
+    } else if app.sidebar && app.focus == Focus::Sidebar {
+        sidebar(frame, app, main, &mut hits);
+    } else {
+        draw_query(frame, app, main, &mut hits);
+    }
+
+    let [shortcuts, message] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(footer);
+    let text = if show_sidebar {
+        "Tab 切换焦点  F2 新建  F3 编辑  F4 连接  F12 管理"
+    } else {
+        "Tab 切换焦点  F2 新建  F4 连接"
+    };
+    frame.render_widget(Line::styled(text, Style::default().fg(DIM)), shortcuts);
+    button_right(
+        frame,
+        shortcuts,
+        "F10 退出",
+        true,
+        false,
+        Click::Quit,
+        &mut hits,
+    );
+    if !app.notice.is_empty() {
+        frame.render_widget(
+            Line::styled(
+                query::preview(&app.notice, usize::from(message.width)),
+                Style::default().fg(Color::Yellow),
+            ),
+            message,
+        );
+    } else {
+        frame.render_widget(
+            Line::styled(
+                "方向键移动  PgUp/PgDn 翻屏  Enter 查看完整内容",
+                Style::default().fg(DIM),
+            ),
+            message,
+        );
+    }
+
+    if let Some(mut modal) = app.modal.take() {
+        hits.clear();
+        render_modal(frame, app, &mut modal, &mut hits);
+        app.modal = Some(modal);
+    }
+    app.hits = hits;
+}
+
+fn panel(label: &str, focused: bool) -> Block<'_> {
+    Block::default()
+        .title(label)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(if focused { ACCENT } else { DIM }))
+}
+
+fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
+    let border = panel("连接与对象", app.focus == Focus::Sidebar);
+    let inside = border.inner(area);
+    frame.render_widget(border, area);
+    let items = app.sidebar_items();
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new("F2 新建连接").style(Style::default().fg(DIM)),
+            inside,
+        );
+        hits.push((line_area(inside, 0), Click::New));
+        return;
+    }
+    let [list, actions] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(inside);
+    let selected = app
+        .selected
+        .as_ref()
+        .and_then(|selected| items.iter().position(|item| item.matches(selected)))
+        .unwrap_or(0);
+    let height = usize::from(list.height);
+    app.sidebar_top = app
+        .sidebar_top
+        .min(selected)
+        .max(selected.saturating_sub(height.saturating_sub(1)));
+    for (index, item) in items.iter().enumerate().skip(app.sidebar_top).take(height) {
+        let (text, active) = match item {
+            SidebarItem::Profile(name) => {
+                let active = app.active.as_ref() == Some(name);
+                (
+                    format!("{} {}", if active { "●" } else { "○" }, name),
+                    active,
+                )
+            }
+            SidebarItem::Schema(name) => {
+                let expanded = app.view().is_some_and(|view| view.expanded.contains(name));
+                (
+                    format!("{} {name}", if expanded { "▾" } else { "▸" }),
+                    false,
+                )
+            }
+            SidebarItem::Object(object) => {
+                let active = app
+                    .view()
+                    .and_then(|view| view.preview.as_ref())
+                    .is_some_and(|preview| preview.object == *object);
+                (format!("  {}", object.name), active)
+            }
+        };
+        let style = if app.focus == Focus::Sidebar && index == selected {
+            SELECTED
+        } else if active {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let row = line_area(list, (index - app.sidebar_top) as u16);
+        frame.render_widget(
+            Line::styled(query::preview(&text, usize::from(row.width)), style),
+            row,
+        );
+        hits.push((row, Click::Sidebar(item.clone())));
+    }
+    button(
+        frame,
+        line_area(actions, 0),
+        "新建 F2",
+        true,
+        false,
+        Click::New,
+        hits,
+    );
+    button(
+        frame,
+        line_area(actions, 1),
+        "连接管理 F12",
+        app.active.is_some(),
+        false,
+        Click::Manage,
+        hits,
+    );
+    let driver = app.profile().map(|profile| profile.driver);
+    let connected = app.view().is_some_and(|view| view.connected);
+    match driver {
+        Some(Driver::Mysql) => {
+            button(
+                frame,
+                line_area(actions, 2),
+                "刷新对象 F11",
+                connected,
+                false,
+                Click::Refresh,
+                hits,
+            );
+        }
+        Some(Driver::Redis) => {
+            button(
+                frame,
+                line_area(actions, 2),
+                "浏览键 Ctrl+L",
+                connected,
+                false,
+                Click::Filter,
+                hits,
+            );
+        }
+        None => {}
+    }
+}
+
+fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
+    let [editor, results] = Layout::vertical([
+        Constraint::Length((area.height / 3).clamp(5, 12)),
+        Constraint::Min(4),
+    ])
+    .areas(area);
+    let focus = app.focus;
+    let connected = app.view().is_some_and(|view| view.connected);
+    let busy = app.busy();
+    let driver = app.profile().map(|profile| profile.driver);
+    let title = if driver == Some(Driver::Redis) {
+        "Redis 命令"
+    } else {
+        "SQL 编辑器"
+    };
+    let endpoint = match (app.profile(), app.view()) {
+        (Some(profile), Some(view)) => {
+            let database = view.database.as_deref().unwrap_or(&profile.database);
+            let context = if profile.cluster() {
+                "集群 · DB 0".to_string()
+            } else if profile.driver == Driver::Redis {
+                format!(
+                    "单机 · DB {}",
+                    if database.is_empty() { "0" } else { database }
+                )
+            } else if database.is_empty() {
+                "默认库".into()
+            } else {
+                database.into()
+            };
+            let mode = if !view.connected {
+                " · 已断开"
+            } else if profile.read_only {
+                " · 客户端只读"
+            } else {
+                ""
+            };
+            format!(
+                "{} / {context}{mode}{}",
+                profile.name,
+                if view.transaction {
+                    " · 事务中"
+                } else {
+                    ""
+                }
+            )
+        }
+        _ => "未选择连接".into(),
+    };
+    let border = panel(title, focus == Focus::Editor);
+    let inside = border.inner(editor);
+    frame.render_widget(border, editor);
+    let [heading, input, controls] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inside);
+    let left = button_right(
+        frame,
+        heading,
+        "停止等待",
+        app.cancellable(),
+        false,
+        Click::Stop,
+        hits,
+    );
+    let left = button_right(
+        frame,
+        left,
+        "执行 F5",
+        connected && !busy,
+        true,
+        Click::Run,
+        hits,
+    );
+    frame.render_widget(
+        Line::styled(
+            query::preview(&endpoint, usize::from(left.width)),
+            Style::default().fg(DIM),
+        ),
+        left,
+    );
+    let limit = app.view().map_or(20, |view| view.limit);
+    let timeout = app.view().map_or(5, |view| view.timeout);
+    let left = button_right(
+        frame,
+        controls,
+        &format!("超时 {timeout}s"),
+        !busy && app.active.is_some(),
+        false,
+        Click::Timeout,
+        hits,
+    );
+    let left = button_right(
+        frame,
+        left,
+        &format!("行数上限 {limit}"),
+        !busy && app.active.is_some(),
+        false,
+        Click::Limit,
+        hits,
+    );
+    if left.width >= 9 {
+        button(
+            frame,
+            left,
+            if left.width >= 18 {
+                "补全 Ctrl+Space"
+            } else {
+                "补全"
+            },
+            app.active.is_some(),
+            false,
+            Click::Complete,
+            hits,
+        );
+    }
+    if let Some(view) = app.view_mut() {
+        view.editor.set_cursor_style(if focus == Focus::Editor {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        });
+        frame.render_widget(&view.editor, input);
+        hits.push((input, Click::Editor));
+    }
+    let default_status = if app.active.is_some() {
+        "F4 连接"
+    } else {
+        "F2 新建连接"
+    };
+    if let Some(view) = app.view_mut() {
+        draw_results(frame, view, results, focus == Focus::Results, !busy, hits);
+    } else {
+        let border = panel("查询结果", focus == Focus::Results);
+        let area = border.inner(results);
+        frame.render_widget(border, results);
+        frame.render_widget(Line::styled(default_status, Style::default().fg(DIM)), area);
+    }
+    if let Some(completion) = &app.completion {
+        let box_height =
+            (completion.values.len().max(1) as u16 + 2).min(area.height.saturating_sub(1));
+        let x = input.x + (completion.position.1 as u16).min(input.width.saturating_sub(18));
+        let y = (input.y + completion.position.0 as u16 + 1)
+            .min(area.bottom().saturating_sub(box_height));
+        let popup = Rect::new(x, y, 40.min(area.right().saturating_sub(x)), box_height);
+        frame.render_widget(Clear, popup);
+        let border = panel("补全", true);
+        let inner = border.inner(popup);
+        frame.render_widget(border, popup);
+        if completion.values.is_empty() {
+            frame.render_widget(
+                Line::raw(if busy {
+                    "正在查找…"
+                } else {
+                    "没有匹配的候选"
+                }),
+                inner,
+            );
+        }
+        for (index, name) in completion
+            .values
+            .iter()
+            .take(usize::from(inner.height))
+            .enumerate()
+        {
+            let line = line_area(inner, index as u16);
+            let style = if index == completion.selected {
+                SELECTED
+            } else {
+                Style::default()
+            };
+            frame.render_widget(
+                Line::styled(query::preview(name, usize::from(line.width)), style),
+                line,
+            );
+            hits.push((line, Click::Suggestion(index)));
+        }
+    }
+}
+
+fn draw_results(
+    frame: &mut Frame,
+    view: &mut View,
+    area: Rect,
+    focused: bool,
+    ready: bool,
+    hits: &mut Hits,
+) {
+    let border = panel("结果", focused);
+    let inside = border.inner(area);
+    frame.render_widget(border, area);
+    let has_pages = view.preview.is_some() || view.more_keys;
+    let [heading, body, pages] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(u16::from(has_pages)),
+    ])
+    .areas(inside);
+    let title = view
+        .preview
+        .as_ref()
+        .map_or_else(|| "查询结果".into(), |preview| preview.object.label());
+    let action_width = if view.preview.is_some() { 11 } else { 0 };
+    let title_width = heading
+        .width
+        .saturating_sub(action_width)
+        .min((title.width() + 1) as u16);
+    let title_area = Rect {
+        width: title_width,
+        ..heading
+    };
+    frame.render_widget(
+        Line::styled(
+            query::preview(&title, usize::from(title_area.width)),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        title_area,
+    );
+    let remainder = right_of(heading, title_width);
+    let remaining = if view.preview.is_some() {
+        button(
+            frame,
+            remainder,
+            "表结构",
+            view.connected && ready,
+            false,
+            Click::Structure,
+            hits,
+        )
+    } else {
+        remainder
+    };
+    frame.render_widget(
+        Line::from(query::preview(&view.status, usize::from(remaining.width))).right_aligned(),
+        remaining,
+    );
+    if has_pages {
+        let mut left = pages;
+        if let Some(preview) = &view.preview {
+            let start = (preview.pages.len().saturating_sub(1)) * preview.page_size + 1;
+            let label = if view.grid.rows.is_empty() {
+                format!("第 {} 页", preview.pages.len())
+            } else {
+                format!(
+                    "第 {} 页 · {}–{} 行",
+                    preview.pages.len(),
+                    start,
+                    start + view.grid.rows.len() - 1
+                )
+            };
+            if ready && view.connected && preview.next.is_some() {
+                left = button_right(frame, left, "下一页", true, false, Click::Next, hits);
+            }
+            if ready && view.connected && preview.pages.len() > 1 {
+                left = button_right(frame, left, "上一页", true, false, Click::Previous, hits);
+            }
+            frame.render_widget(
+                Line::raw(query::preview(&label, usize::from(left.width))),
+                left,
+            );
+        } else if view.more_keys {
+            button_right(
+                frame,
+                left,
+                "下一页",
+                ready && view.connected,
+                false,
+                Click::Next,
+                hits,
+            );
+        }
+    }
+    draw_grid(frame, &view.grid, &mut view.cursor, body, focused, hits);
+}
+
+fn draw_grid(
+    frame: &mut Frame,
+    grid: &Grid,
+    cursor: &mut crate::app::Cursor,
+    area: Rect,
+    focused: bool,
+    hits: &mut Hits,
+) {
+    if grid.columns.is_empty() || area.is_empty() {
+        return;
+    }
+    let widths = grid
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(col, heading)| {
+            let width = grid
+                .rows
+                .iter()
+                .take(20)
+                .filter_map(|row| row.get(col)?.as_ref())
+                .map(|value| query::preview(value, 26).width())
+                .max()
+                .unwrap_or(0);
+            heading.width().max(width).clamp(4, 26) as u16
+        })
+        .collect::<Vec<_>>();
+    cursor.row = cursor.row.min(grid.rows.len().saturating_sub(1));
+    cursor.col = cursor.col.min(grid.columns.len() - 1);
+    cursor.height = usize::from(area.height.saturating_sub(1)).max(1);
+    cursor.left = cursor.left.min(cursor.col);
+    let count = loop {
+        let count = column_layout(&widths[cursor.left..], area.width).len();
+        if cursor.left + count > cursor.col || cursor.left >= cursor.col {
+            break count;
+        }
+        cursor.left += 1;
+    };
+    cursor.columns = count.max(1);
+    cursor.ensure_visible();
+    let layout = column_layout(&widths[cursor.left..], area.width);
+    let header = grid
+        .columns
+        .iter()
+        .skip(cursor.left)
+        .zip(&layout)
+        .map(|(name, width)| {
+            Cell::from(query::preview(name, usize::from(*width)))
+                .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
+        });
+    let rows = grid
+        .rows
+        .iter()
+        .enumerate()
+        .skip(cursor.top)
+        .take(cursor.height)
+        .map(|(row, values)| {
+            let mut x = area.x;
+            let y = area.y + 1 + (row - cursor.top) as u16;
+            let cells = layout
+                .iter()
+                .enumerate()
+                .map(|(index, width)| {
+                    let column = cursor.left + index;
+                    let value = values.get(column).and_then(Option::as_deref);
+                    let style = if cursor.row == row && cursor.col == column && focused {
+                        SELECTED
+                    } else if value.is_none() {
+                        Style::default().fg(DIM).add_modifier(Modifier::ITALIC)
+                    } else {
+                        Style::default()
+                    };
+                    if y < area.bottom() {
+                        hits.push((Rect::new(x, y, *width, 1), Click::Detail(row, column)));
+                    }
+                    x += width + 1;
+                    Cell::from(query::preview(value.unwrap_or("NULL"), usize::from(*width)))
+                        .style(style)
+                })
+                .collect::<Vec<_>>();
+            TableRow::new(cells)
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        Table::new(rows, layout.iter().copied().map(Constraint::Length))
+            .header(TableRow::new(header))
+            .column_spacing(1),
+        area,
+    );
+}
+
+fn column_layout(widths: &[u16], width: u16) -> Vec<u16> {
+    let mut remaining = width;
+    let mut layout = Vec::new();
+    for &width in widths {
+        if remaining == 0 {
+            break;
+        }
+        let width = width.min(remaining);
+        layout.push(width);
+        remaining = remaining.saturating_sub(width + 1);
+    }
+    layout
+}
+
+fn render_modal(frame: &mut Frame, app: &App, modal: &mut Modal, hits: &mut Hits) {
+    match modal {
+        Modal::Form(form) => draw_form(frame, form, app.busy(), hits),
+        Modal::Structure {
+            object,
+            data,
+            scroll,
+            left,
+        } => draw_structure(frame, object, data, *scroll, *left, hits),
+        Modal::Detail(detail) => draw_detail(frame, detail, hits),
+        Modal::Manage(selected) => {
+            let area = dialog(frame, 46, 8, "连接管理", hits);
+            for (index, label) in app.manage_items().into_iter().enumerate() {
+                button(
+                    frame,
+                    line_area(area, index as u16 + 1),
+                    label,
+                    true,
+                    index == *selected,
+                    Click::ManageItem(index),
+                    hits,
+                );
+            }
+        }
+        Modal::Confirm(target) => {
+            let title = match target {
+                Confirmation::Remove => "删除连接及其凭据？",
+                Confirmation::Credentials => "清除已保存的凭据？",
+            };
+            let area = dialog(frame, 48, 6, title, hits);
+            frame.render_widget(
+                Paragraph::new("Enter / Y 确认     Esc 返回").wrap(Wrap { trim: true }),
+                area,
+            );
+        }
+        Modal::Filter(prefix) => {
+            let area = dialog(frame, 58, 7, "Redis 键名前缀", hits);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::raw(query::safe_text(prefix, false)),
+                    Line::styled("Enter 浏览 · Esc 返回", Style::default().fg(DIM)),
+                ])
+                .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
+        Modal::Help => {
+            let area = dialog(frame, 72, 18, "快捷键", hits);
+            frame.render_widget(Paragraph::new(
+                "Tab / Shift+Tab 切换区域\nF2 新建 · F3 编辑 · F4 连接 · F12 连接管理\nF5 执行当前语句/选区 · Esc 停止等待\nCtrl+Space 补全 · ↑↓ 选择 · Enter/Tab 插入\nF6 切换行数上限 · F7 切换超时\nF8 表结构 · F9 下一页 · Shift+F9 上一页\nF11 刷新 MySQL 对象 · Ctrl+L 浏览 Redis 键\n方向键移动 · PgUp/PgDn 翻屏 · Enter 单元格详情\nCtrl+B 切换侧栏 · F10 退出")
+                .wrap(Wrap { trim: false }), area);
+        }
+    }
+}
+
+fn draw_form(frame: &mut Frame, form: &Form, busy: bool, hits: &mut Hits) {
+    let fields = form.fields();
+    let area = dialog(
+        frame,
+        72,
+        fields.len() as u16 + 6,
+        if form.original.is_some() {
+            "编辑连接"
+        } else {
+            "新建连接"
+        },
+        hits,
+    );
+    let [list, notice, controls] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(2),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let top = form
+        .selected
+        .saturating_sub(usize::from(list.height).saturating_sub(1));
+    for (index, field) in fields
+        .into_iter()
+        .enumerate()
+        .skip(top)
+        .take(usize::from(list.height))
+    {
+        let row = line_area(list, (index - top) as u16);
+        let style = if index == form.selected {
+            SELECTED
+        } else {
+            Style::default()
+        };
+        let value = form.value(field);
+        let label = format!("{}  {}", field.label(form.profile.driver), value);
+        frame.render_widget(
+            Line::styled(query::preview(&label, usize::from(row.width)), style),
+            row,
+        );
+        hits.push((row, Click::FormField(index)));
+    }
+    let message = if form.notice.is_empty() {
+        "Tab/↑↓ 选字段 · ←/→ 切换选项 · Ctrl+U 清空"
+    } else {
+        &form.notice
+    };
+    frame.render_widget(
+        Paragraph::new(query::safe_text(message, false))
+            .wrap(Wrap { trim: false })
+            .style(Style::default().fg(DIM)),
+        notice,
+    );
+    let remaining = button_right(frame, controls, "保存 F2", !busy, true, Click::Save, hits);
+    button_right(
+        frame,
+        remaining,
+        "测试连接 F5",
+        !busy,
+        false,
+        Click::Test,
+        hits,
+    );
+}
+
+fn draw_structure(
+    frame: &mut Frame,
+    object: &Object,
+    data: &Structure,
+    scroll: u16,
+    left: usize,
+    hits: &mut Hits,
+) {
+    let title = format!(
+        "{} · {}结构",
+        query::safe_text(&object.label(), false),
+        if object.view { "视图" } else { "表" }
+    );
+    let area = dialog(frame, 100, 26, &title, hits);
+    let [fields, indexes, hints] = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(if data.indexes.is_empty() {
+            0
+        } else {
+            (data.indexes.len() as u16 + 2).min(6)
+        }),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    meta_table(
+        frame,
+        fields,
+        &[
+            "字段名",
+            "数据类型",
+            "允许 NULL",
+            "默认值",
+            "键",
+            "额外属性",
+        ],
+        &[21, 19, 10, 18, 8, 25],
+        &data.fields,
+        scroll,
+        left,
+    );
+    if !data.indexes.is_empty() {
+        let [title, table] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(indexes);
+        frame.render_widget(Line::styled("索引", Style::default().fg(DIM)), title);
+        meta_table(
+            frame,
+            table,
+            &["索引名", "字段", "类型"],
+            &[26, 26, 14],
+            &data.indexes,
+            scroll,
+            0,
+        );
+    }
+    frame.render_widget(
+        Line::styled("方向键滚动 · Esc 关闭", Style::default().fg(DIM)),
+        hints,
+    );
+}
+
+fn meta_table(
+    frame: &mut Frame,
+    area: Rect,
+    columns: &[&str],
+    widths: &[u16],
+    rows: &[Row],
+    scroll: u16,
+    left: usize,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let layout = column_layout(&widths[left..], area.width);
+    let header = TableRow::new(columns.iter().skip(left).zip(&layout).map(|(name, width)| {
+        Cell::from(query::preview(name, usize::from(*width)))
+            .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
+    }));
+    let capacity = usize::from(area.height.saturating_sub(1));
+    let start = usize::from(scroll).min(rows.len().saturating_sub(capacity));
+    let rows = rows.iter().skip(start).take(capacity).map(|row| {
+        TableRow::new(row.iter().skip(left).zip(&layout).map(|(value, width)| {
+            query::preview(
+                value.as_deref().filter(|s| !s.is_empty()).unwrap_or("—"),
+                usize::from(*width),
+            )
+        }))
+    });
+    frame.render_widget(
+        Table::new(rows, layout.iter().copied().map(Constraint::Length))
+            .header(header)
+            .column_spacing(1),
+        area,
+    );
+}
+
+fn draw_detail(frame: &mut Frame, detail: &mut Detail, hits: &mut Hits) {
+    let area = dialog(frame, 94, 26, &query::safe_text(&detail.title, false), hits);
+    let [buttons, body] = Layout::vertical([
+        Constraint::Length(u16::from(detail.json.is_some())),
+        Constraint::Min(1),
+    ])
+    .areas(area);
+    if detail.json.is_some() {
+        let right = button(
+            frame,
+            buttons,
+            "格式化 JSON",
+            true,
+            detail.formatted,
+            Click::Format,
+            hits,
+        );
+        button(
+            frame,
+            right,
+            "原始内容",
+            true,
+            !detail.formatted,
+            Click::Raw,
+            hits,
+        );
+    }
+    let value = if detail.formatted {
+        detail.json.as_deref().unwrap_or(&detail.raw)
+    } else {
+        &detail.raw
+    };
+    let value = query::safe_text(value, true);
+    let visual_lines = value
+        .split('\n')
+        .map(|line| line.width().max(1).div_ceil(usize::from(body.width.max(1))))
+        .sum::<usize>();
+    let max_scroll = visual_lines
+        .saturating_sub(usize::from(body.height))
+        .min(usize::from(u16::MAX)) as u16;
+    detail.scroll = detail.scroll.min(max_scroll);
+    let lines = value
+        .split('\n')
+        .map(|line| {
+            if detail.formatted {
+                json_line(line)
+            } else {
+                Line::raw(line)
+            }
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((detail.scroll, 0)),
+        body,
+    );
+}
+
+fn json_line(text: &str) -> Line<'_> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let mut end = start + 1;
+        let color = if bytes[start] == b'"' {
+            while end < bytes.len() {
+                if bytes[end] == b'\\' {
+                    end = (end + 2).min(bytes.len());
+                } else if bytes[end] == b'"' {
+                    end += 1;
+                    break;
+                } else {
+                    end += 1;
+                }
+            }
+            if text[end..].trim_start().starts_with(':') {
+                Color::Cyan
+            } else {
+                Color::Green
+            }
+        } else if bytes[start].is_ascii_alphanumeric() || bytes[start] == b'-' {
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || b"+-.".contains(&bytes[end]))
+            {
+                end += 1;
+            }
+            if bytes[start].is_ascii_alphabetic() {
+                Color::Magenta
+            } else {
+                Color::Yellow
+            }
+        } else {
+            Color::Reset
+        };
+        spans.push(Span::styled(&text[start..end], Style::default().fg(color)));
+        start = end;
+    }
+    Line::from(spans)
+}
+
+fn dialog(frame: &mut Frame, width: u16, height: u16, title: &str, hits: &mut Hits) -> Rect {
+    let full = frame.area();
+    let width = width.min(full.width.saturating_sub(4));
+    let height = height.min(full.height.saturating_sub(2));
+    let area = Rect::new(
+        full.x + (full.width - width) / 2,
+        full.y + (full.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, area);
+    let border = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+    let inner = border.inner(area);
+    frame.render_widget(border, area);
+    let [heading, body] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+    let left = button_right(frame, heading, "Esc 关闭", true, false, Click::Close, hits);
+    frame.render_widget(
+        Line::styled(
+            query::preview(title, usize::from(left.width)),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        left,
+    );
+    body
+}
+
+fn line_area(area: Rect, row: u16) -> Rect {
+    Rect::new(
+        area.x,
+        area.y.saturating_add(row),
+        area.width,
+        u16::from(row < area.height),
+    )
+}
+
+fn right_of(area: Rect, width: u16) -> Rect {
+    let take = width.min(area.width);
+    Rect::new(area.x + take, area.y, area.width - take, area.height)
+}
+
+fn button(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    enabled: bool,
+    primary: bool,
+    action: Click,
+    hits: &mut Hits,
+) -> Rect {
+    if area.is_empty() {
+        return area;
+    }
+    let width = (label.width() as u16 + 2).min(area.width);
+    let block = Rect { width, ..area };
+    let style = if !enabled {
+        Style::default().fg(DIM)
+    } else if primary {
+        SELECTED
+    } else {
+        Style::default().fg(ACCENT).add_modifier(Modifier::REVERSED)
+    };
+    frame.render_widget(
+        Line::styled(
+            query::preview(&format!(" {label} "), usize::from(width)),
+            style,
+        ),
+        block,
+    );
+    if enabled {
+        hits.push((block, action));
+    }
+    right_of(area, width.saturating_add(1))
+}
+
+fn button_right(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    enabled: bool,
+    primary: bool,
+    action: Click,
+    hits: &mut Hits,
+) -> Rect {
+    if area.is_empty() {
+        return area;
+    }
+    let width = (label.width() as u16 + 2).min(area.width);
+    let button_area = Rect::new(area.right() - width, area.y, width, area.height);
+    button(frame, button_area, label, enabled, primary, action, hits);
+    Rect {
+        width: area.width.saturating_sub(width + 1),
+        ..area
+    }
+}

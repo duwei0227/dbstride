@@ -1,0 +1,1837 @@
+use crossterm::event::{
+    Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
+use dbstride::{
+    config::{self, Config, Driver, Password, Profile},
+    db::{Action, Grid, Object, Outcome, Pending, Structure, Update, Worker},
+    query,
+};
+use ratatui::layout::Rect;
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::Instant,
+};
+use tui_textarea::{CursorMove, TextArea};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Sidebar,
+    Editor,
+    Results,
+}
+
+#[derive(Clone)]
+pub enum SidebarItem {
+    Profile(String),
+    Schema(String),
+    Object(Object),
+}
+
+impl SidebarItem {
+    pub fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Profile(a), Self::Profile(b)) | (Self::Schema(a), Self::Schema(b)) => a == b,
+            (Self::Object(a), Self::Object(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Click {
+    Sidebar(SidebarItem),
+    Editor,
+    New,
+    Edit,
+    Manage,
+    Run,
+    Stop,
+    Complete,
+    Limit,
+    Timeout,
+    Structure,
+    Next,
+    Previous,
+    Filter,
+    Refresh,
+    Collapse,
+    Quit,
+    FormField(usize),
+    Test,
+    Save,
+    Close,
+    ManageItem(usize),
+    Format,
+    Raw,
+    Detail(usize, usize),
+    Suggestion(usize),
+}
+
+#[derive(Default)]
+pub struct Cursor {
+    pub row: usize,
+    pub col: usize,
+    pub top: usize,
+    pub left: usize,
+    pub height: usize,
+    pub columns: usize,
+}
+
+impl Cursor {
+    pub fn move_by(&mut self, dy: isize, dx: isize, rows: usize, cols: usize) {
+        self.row = self
+            .row
+            .saturating_add_signed(dy)
+            .min(rows.saturating_sub(1));
+        self.col = self
+            .col
+            .saturating_add_signed(dx)
+            .min(cols.saturating_sub(1));
+        self.ensure_visible();
+    }
+
+    pub fn ensure_visible(&mut self) {
+        self.top = self
+            .top
+            .min(self.row)
+            .max(self.row.saturating_sub(self.height.max(1) - 1));
+        self.left = self
+            .left
+            .min(self.col)
+            .max(self.col.saturating_sub(self.columns.max(1) - 1));
+    }
+}
+
+pub struct Preview {
+    pub object: Object,
+    pub pages: Vec<Option<String>>,
+    pub next: Option<String>,
+    pub page_size: usize,
+}
+
+pub struct View {
+    pub editor: TextArea<'static>,
+    pub grid: Grid,
+    pub cursor: Cursor,
+    pub objects: Vec<Object>,
+    pub expanded: HashSet<String>,
+    pub connected: bool,
+    pub transaction: bool,
+    pub database: Option<String>,
+    pub limit: usize,
+    pub timeout: u64,
+    pub status: String,
+    pub preview: Option<Preview>,
+    pub more_keys: bool,
+    pub prefix: String,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        let mut editor = TextArea::default();
+        editor
+            .set_selection_style(ratatui::style::Style::default().bg(ratatui::style::Color::Blue));
+        editor.set_cursor_line_style(ratatui::style::Style::default());
+        Self {
+            editor,
+            grid: Grid::default(),
+            cursor: Cursor::default(),
+            objects: Vec::new(),
+            expanded: HashSet::new(),
+            connected: false,
+            transaction: false,
+            database: None,
+            limit: 20,
+            timeout: 5,
+            status: "请选择连接".into(),
+            preview: None,
+            more_keys: false,
+            prefix: String::new(),
+        }
+    }
+}
+
+pub struct Detail {
+    pub title: String,
+    pub raw: String,
+    pub json: Option<String>,
+    pub formatted: bool,
+    pub scroll: u16,
+}
+
+pub enum Modal {
+    Form(Box<Form>),
+    Structure {
+        object: Object,
+        data: Structure,
+        scroll: u16,
+        left: usize,
+    },
+    Detail(Detail),
+    Manage(usize),
+    Confirm(Confirmation),
+    Filter(String),
+    Help,
+}
+
+#[derive(Clone, Copy)]
+pub enum Confirmation {
+    Remove,
+    Credentials,
+}
+
+#[derive(Clone, Copy)]
+pub enum Field {
+    Name,
+    Driver,
+    Cluster,
+    Host,
+    Port,
+    Seeds,
+    Database,
+    Username,
+    Password,
+    Remember,
+    ReadOnly,
+    Tls,
+    Ca,
+}
+
+impl Field {
+    pub fn label(self, driver: Driver) -> &'static str {
+        match self {
+            Self::Name => "名称",
+            Self::Driver => "数据库",
+            Self::Cluster => "Redis 模式",
+            Self::Host => "主机",
+            Self::Port => "端口",
+            Self::Seeds => "种子节点",
+            Self::Database if driver == Driver::Redis => "逻辑库",
+            Self::Database => "默认库",
+            Self::Username => "用户名",
+            Self::Password => "密码",
+            Self::Remember => "保存密码",
+            Self::ReadOnly => "客户端只读",
+            Self::Tls => "TLS",
+            Self::Ca => "CA 文件",
+        }
+    }
+}
+
+pub struct Form {
+    pub original: Option<String>,
+    pub profile: Profile,
+    pub port: String,
+    pub seeds: String,
+    pub ca: String,
+    pub secret: Password,
+    pub remember: bool,
+    pub cluster: bool,
+    pub selected: usize,
+    pub notice: String,
+}
+
+impl Form {
+    fn new(profile: Option<&Profile>) -> Self {
+        let default = Profile::default();
+        let original = profile.map(|profile| profile.name.clone());
+        let profile = profile.unwrap_or(&default).clone();
+        Self {
+            original,
+            port: profile
+                .port
+                .map(|port| port.to_string())
+                .unwrap_or_default(),
+            seeds: profile.seeds.join(", "),
+            ca: profile
+                .ca_file
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            secret: Password::default(),
+            remember: profile.credential_ref.is_some(),
+            cluster: profile.cluster(),
+            profile,
+            selected: 0,
+            notice: String::new(),
+        }
+    }
+
+    pub fn fields(&self) -> Vec<Field> {
+        let mut fields = vec![Field::Name, Field::Driver];
+        if self.profile.driver == Driver::Redis {
+            fields.push(Field::Cluster);
+        }
+        if self.profile.driver == Driver::Redis && self.cluster {
+            fields.push(Field::Seeds);
+        } else {
+            fields.extend([Field::Host, Field::Port, Field::Database]);
+        }
+        fields.extend([
+            Field::Username,
+            Field::Password,
+            Field::Remember,
+            Field::ReadOnly,
+            Field::Tls,
+        ]);
+        if self.profile.tls {
+            fields.push(Field::Ca);
+        }
+        fields
+    }
+
+    pub fn value(&self, field: Field) -> String {
+        let yes = |value| if value { "开" } else { "关" };
+        match field {
+            Field::Name => self.profile.name.clone(),
+            Field::Driver => if self.profile.driver == Driver::Mysql {
+                "MySQL"
+            } else {
+                "Redis"
+            }
+            .into(),
+            Field::Cluster => if self.cluster { "集群" } else { "单机" }.into(),
+            Field::Host if self.profile.host.is_empty() => "（默认 127.0.0.1）".into(),
+            Field::Host => self.profile.host.clone(),
+            Field::Port if self.port.is_empty() => format!("（默认 {}）", self.profile.port()),
+            Field::Port => self.port.clone(),
+            Field::Seeds if self.seeds.is_empty() => "逗号分隔 host:port".into(),
+            Field::Seeds => self.seeds.clone(),
+            Field::Database => self.profile.database.clone(),
+            Field::Username => self.profile.username.clone(),
+            Field::Password
+                if self.secret.is_empty()
+                    && (self.profile.credential_ref.is_some()
+                        || self.profile.password_env.is_some()) =>
+            {
+                "（留空保留原密码）".into()
+            }
+            Field::Password => "•".repeat(self.secret.chars().count().min(80)),
+            Field::Remember => yes(self.remember).into(),
+            Field::ReadOnly => yes(self.profile.read_only).into(),
+            Field::Tls => yes(self.profile.tls).into(),
+            Field::Ca => self.ca.clone(),
+        }
+    }
+
+    fn build(&self) -> anyhow::Result<Profile> {
+        let mut profile = self.profile.clone();
+        profile.name = profile.name.trim().into();
+        profile.host = profile.host.trim().into();
+        profile.database = profile.database.trim().into();
+        profile.username = profile.username.trim().into();
+        profile.port = if self.port.trim().is_empty() {
+            None
+        } else {
+            Some(self.port.trim().parse()?)
+        };
+        profile.seeds = if profile.driver == Driver::Redis && self.cluster {
+            let seeds: Vec<String> = self
+                .seeds
+                .split(',')
+                .map(str::trim)
+                .filter(|node| !node.is_empty())
+                .map(str::to_owned)
+                .collect();
+            anyhow::ensure!(!seeds.is_empty(), "请至少填写一个种子节点");
+            profile.database = "0".into();
+            profile.host.clear();
+            profile.port = None;
+            seeds
+        } else {
+            Vec::new()
+        };
+        profile.ca_file =
+            (!self.ca.trim().is_empty() && profile.tls).then(|| PathBuf::from(self.ca.trim()));
+        Config {
+            connections: vec![profile.clone()],
+        }
+        .validate()?;
+        Ok(profile)
+    }
+
+    fn input(&mut self, key: KeyEvent) {
+        let field = self.fields()[self.selected];
+        if matches!(
+            key.code,
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+        ) {
+            match field {
+                Field::Driver => {
+                    self.profile.driver = if self.profile.driver == Driver::Mysql {
+                        Driver::Redis
+                    } else {
+                        Driver::Mysql
+                    };
+                    self.port.clear();
+                    self.profile.database.clear();
+                    return;
+                }
+                Field::Cluster => {
+                    self.cluster = !self.cluster;
+                    return;
+                }
+                Field::Remember => {
+                    self.remember = !self.remember;
+                    return;
+                }
+                Field::ReadOnly => {
+                    self.profile.read_only = !self.profile.read_only;
+                    return;
+                }
+                Field::Tls => {
+                    self.profile.tls = !self.profile.tls;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some(text) = self.text_field(field) else {
+            return;
+        };
+        match key.code {
+            KeyCode::Backspace | KeyCode::Delete => {
+                text.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if matches!(field, Field::Password) {
+                    use zeroize::Zeroize;
+                    text.zeroize();
+                } else {
+                    text.clear();
+                }
+            }
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !ch.is_control() =>
+            {
+                text.push(ch)
+            }
+            _ => {}
+        }
+    }
+    fn text_field(&mut self, field: Field) -> Option<&mut String> {
+        Some(match field {
+            Field::Name => &mut self.profile.name,
+            Field::Host => &mut self.profile.host,
+            Field::Port => &mut self.port,
+            Field::Seeds => &mut self.seeds,
+            Field::Database => &mut self.profile.database,
+            Field::Username => &mut self.profile.username,
+            Field::Password => &mut self.secret,
+            Field::Ca => &mut self.ca,
+            _ => return None,
+        })
+    }
+
+    fn paste(&mut self, text: String) {
+        let field = self.fields()[self.selected];
+        let text = Password::new(text);
+        if let Some(value) = self.text_field(field) {
+            value.extend(text.chars().filter(|ch| !ch.is_control()));
+        }
+    }
+}
+
+pub struct Completion {
+    pub prefix: String,
+    pub position: (usize, usize),
+    pub values: Vec<String>,
+    pub selected: usize,
+    pub quote_redis: bool,
+}
+
+enum Purpose {
+    Connect,
+    Test,
+    Disconnect,
+    Objects,
+    Query,
+    Preview,
+    Structure(Object),
+    Scan,
+    Suggest,
+}
+struct Job {
+    owner: String,
+    purpose: Purpose,
+    pending: Pending,
+    started: Instant,
+}
+
+pub struct App {
+    pub path: PathBuf,
+    pub config: Config,
+    pub active: Option<String>,
+    views: HashMap<String, View>,
+    secrets: HashMap<String, Password>,
+    worker: Worker,
+    job: Option<Job>,
+    pub focus: Focus,
+    pub sidebar: bool,
+    pub selected: Option<SidebarItem>,
+    pub sidebar_top: usize,
+    pub modal: Option<Modal>,
+    pub completion: Option<Completion>,
+    pub hits: Vec<(Rect, Click)>,
+    pub notice: String,
+    pub exit: bool,
+}
+
+impl App {
+    pub fn new(config: Config, path: PathBuf, initial: Option<String>) -> anyhow::Result<Self> {
+        let mut app = Self {
+            path,
+            config,
+            active: None,
+            views: HashMap::new(),
+            secrets: HashMap::new(),
+            worker: Worker::new()?,
+            job: None,
+            focus: Focus::Sidebar,
+            sidebar: true,
+            selected: None,
+            sidebar_top: 0,
+            modal: None,
+            completion: None,
+            hits: Vec::new(),
+            notice: String::new(),
+            exit: false,
+        };
+        if let Some(name) = initial {
+            anyhow::ensure!(
+                app.config
+                    .connections
+                    .iter()
+                    .any(|profile| profile.name == name),
+                "未找到连接 {name}"
+            );
+            app.select_profile(&name, true);
+        } else if let Some(name) = app
+            .config
+            .connections
+            .first()
+            .map(|profile| profile.name.clone())
+        {
+            app.select_profile(&name, false);
+        }
+        Ok(app)
+    }
+
+    pub fn profile(&self) -> Option<&Profile> {
+        let name = self.active.as_ref()?;
+        self.config
+            .connections
+            .iter()
+            .find(|profile| &profile.name == name)
+    }
+
+    pub fn view(&self) -> Option<&View> {
+        self.views.get(self.active.as_ref()?)
+    }
+    pub fn view_mut(&mut self) -> Option<&mut View> {
+        self.views.get_mut(self.active.as_ref()?)
+    }
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+    pub fn cancellable(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| !matches!(job.purpose, Purpose::Disconnect))
+    }
+
+    pub fn sidebar_items(&self) -> Vec<SidebarItem> {
+        let mut items = self
+            .config
+            .connections
+            .iter()
+            .map(|p| SidebarItem::Profile(p.name.clone()))
+            .collect::<Vec<_>>();
+        if let Some(view) = self.view() {
+            let mut last = None;
+            for object in &view.objects {
+                if last != Some(object.schema.as_str()) {
+                    items.push(SidebarItem::Schema(object.schema.clone()));
+                    last = Some(object.schema.as_str());
+                }
+                if view.expanded.contains(&object.schema) {
+                    items.push(SidebarItem::Object(object.clone()));
+                }
+            }
+        }
+        items
+    }
+
+    fn select_profile(&mut self, name: &str, connect: bool) {
+        self.active = Some(name.into());
+        self.selected = Some(SidebarItem::Profile(name.into()));
+        self.views.entry(name.into()).or_default();
+        self.completion = None;
+        self.notice.clear();
+        if connect && !self.view().is_some_and(|view| view.connected) {
+            self.start(Action::Connect, Purpose::Connect);
+        } else if connect
+            && !self.busy()
+            && self
+                .profile()
+                .is_some_and(|profile| profile.driver == Driver::Mysql)
+            && self.view().is_some_and(|view| view.objects.is_empty())
+        {
+            self.start(Action::Objects, Purpose::Objects);
+        }
+    }
+
+    fn start(&mut self, action: Action, purpose: Purpose) {
+        if self.busy() {
+            self.notice = "正在等待当前操作".into();
+            return;
+        }
+        let Some(profile) = self.profile().cloned() else {
+            self.notice = "请先新建连接（F2）".into();
+            return;
+        };
+        let secret = self.secrets.get(&profile.name).cloned();
+        let view = self
+            .views
+            .get_mut(&profile.name)
+            .expect("active profile has view");
+        if matches!(purpose, Purpose::Query | Purpose::Preview | Purpose::Scan) {
+            view.grid = Grid::default();
+            view.cursor = Cursor::default();
+        }
+        view.status = match purpose {
+            Purpose::Connect => "正在连接…",
+            Purpose::Objects => "正在读取对象…",
+            Purpose::Suggest => "正在补全…",
+            _ => "正在等待…",
+        }
+        .into();
+        let limit = if matches!(purpose, Purpose::Preview) {
+            view.preview
+                .as_ref()
+                .map_or(view.limit, |preview| preview.page_size)
+        } else {
+            view.limit
+        };
+        let pending = self
+            .worker
+            .start(profile.clone(), secret, action, limit, view.timeout);
+        self.job = Some(Job {
+            owner: profile.name,
+            purpose,
+            pending,
+            started: Instant::now(),
+        });
+        self.notice.clear();
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let mut updated = false;
+        while let Ok(event) = self.worker.rx.try_recv() {
+            let Some(job) = self.job.as_ref().filter(|job| job.pending.id == event.id) else {
+                continue;
+            };
+            updated = true;
+            match event.update {
+                Update::Columns(columns) => {
+                    if let Some(view) = self.views.get_mut(&job.owner) {
+                        view.grid.columns = columns;
+                    }
+                }
+                Update::Rows(rows) => {
+                    if let Some(view) = self.views.get_mut(&job.owner) {
+                        view.grid.rows.extend(rows);
+                    }
+                }
+                Update::Finished { result, connected } => {
+                    let job = self.job.take().unwrap();
+                    self.finish(job, result, connected);
+                }
+            }
+        }
+        updated
+    }
+
+    fn finish(&mut self, job: Job, result: Result<Outcome, String>, connected: bool) {
+        if matches!(job.purpose, Purpose::Test) {
+            if let Some(Modal::Form(form)) = &mut self.modal {
+                form.notice = result
+                    .map(|response| response.message)
+                    .unwrap_or_else(|error| error);
+            }
+            return;
+        }
+        let active = self.active.as_deref() == Some(&job.owner);
+        let Some(view) = self.views.get_mut(&job.owner) else {
+            return;
+        };
+        let had_transaction = view.transaction;
+        view.connected = connected;
+        if !connected || matches!(job.purpose, Purpose::Connect) {
+            view.database = None;
+        }
+        if !connected {
+            view.transaction = false;
+            view.objects.clear();
+            view.more_keys = false;
+            if let Some(preview) = &mut view.preview {
+                preview.next = None;
+            }
+        }
+        match result {
+            Err(error) => {
+                view.status = if had_transaction && !connected {
+                    format!("{error} · 事务会话已丢失")
+                } else {
+                    error
+                };
+                if matches!(job.purpose, Purpose::Preview)
+                    && let Some(preview) = &mut view.preview
+                {
+                    preview.next = None;
+                }
+                if active
+                    && matches!(job.purpose, Purpose::Suggest)
+                    && self
+                        .completion
+                        .as_ref()
+                        .is_some_and(|menu| menu.values.is_empty())
+                {
+                    self.completion = None;
+                }
+            }
+            Ok(outcome) => {
+                if let Some(objects) = outcome.objects {
+                    view.objects = objects;
+                    if view.expanded.is_empty() {
+                        let initial = self
+                            .config
+                            .connections
+                            .iter()
+                            .find(|profile| profile.name == job.owner)
+                            .and_then(|profile| {
+                                view.objects
+                                    .iter()
+                                    .find(|object| object.schema == profile.database)
+                            })
+                            .or_else(|| view.objects.first());
+                        if let Some(initial) = initial {
+                            view.expanded.insert(initial.schema.clone());
+                        }
+                    }
+                }
+                if let Some(database) = outcome.database {
+                    view.database = Some(database);
+                }
+                if let Some(state) = outcome.transaction {
+                    view.transaction = state;
+                }
+                if matches!(job.purpose, Purpose::Preview)
+                    && let Some(preview) = &mut view.preview
+                {
+                    preview.next = outcome.next;
+                }
+                if matches!(job.purpose, Purpose::Query | Purpose::Scan) {
+                    view.more_keys = outcome.more_keys;
+                }
+                if !outcome.message.is_empty() {
+                    view.status = outcome.message;
+                }
+                if matches!(
+                    job.purpose,
+                    Purpose::Query | Purpose::Preview | Purpose::Scan
+                ) {
+                    view.status
+                        .push_str(&format!(" · {} ms", job.started.elapsed().as_millis()));
+                }
+                if active {
+                    match job.purpose {
+                        Purpose::Structure(object) => {
+                            if let Some(data) = outcome.structure {
+                                self.modal = Some(Modal::Structure {
+                                    object,
+                                    data,
+                                    scroll: 0,
+                                    left: 0,
+                                });
+                            }
+                        }
+                        Purpose::Suggest => {
+                            if let Some(menu) = &mut self.completion
+                                && menu.position == view.editor.cursor()
+                            {
+                                menu.values.extend(outcome.suggestions.into_iter().filter(
+                                    |item| {
+                                        item.to_lowercase().starts_with(&menu.prefix.to_lowercase())
+                                    },
+                                ));
+                                menu.values.sort();
+                                menu.values.dedup();
+                                menu.values.truncate(8);
+                                view.status = if menu.values.is_empty() {
+                                    "没有匹配的补全"
+                                } else {
+                                    "↑↓ 选择 · Tab/Enter 插入"
+                                }
+                                .into();
+                            }
+                        }
+                        Purpose::Connect
+                            if self
+                                .profile()
+                                .is_some_and(|profile| profile.driver == Driver::Mysql) =>
+                        {
+                            self.start(Action::Objects, Purpose::Objects);
+                        }
+                        Purpose::Disconnect if had_transaction => {
+                            if let Some(view) = self.view_mut() {
+                                view.status.push_str(" · 事务会话已丢失");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn preview(&mut self, object: Object) {
+        if self.busy() {
+            return;
+        }
+        if let Some(view) = self.view_mut() {
+            view.preview = Some(Preview {
+                object: object.clone(),
+                pages: vec![None],
+                next: None,
+                page_size: view.limit,
+            });
+            view.more_keys = false;
+        }
+        self.focus = Focus::Results;
+        self.start(Action::Preview(object, None), Purpose::Preview);
+    }
+
+    fn page(&mut self, forward: bool) {
+        if self.busy() {
+            return;
+        }
+        let Some(view) = self.view_mut() else {
+            return;
+        };
+        if !view.connected {
+            return;
+        }
+        if let Some(preview) = &mut view.preview {
+            if forward {
+                let Some(next) = preview.next.take() else {
+                    return;
+                };
+                preview.pages.push(Some(next));
+            } else if preview.pages.len() > 1 {
+                preview.pages.pop();
+            } else {
+                return;
+            }
+            let action = Action::Preview(
+                preview.object.clone(),
+                preview.pages.last().cloned().flatten(),
+            );
+            self.start(action, Purpose::Preview);
+        } else if forward && view.more_keys {
+            view.more_keys = false;
+            self.start(Action::Scan(None), Purpose::Scan);
+        }
+    }
+
+    fn run(&mut self) {
+        if self.busy() {
+            return;
+        }
+        let Some(driver) = self.profile().map(|p| p.driver) else {
+            self.notice = "请先新建连接（F2）".into();
+            return;
+        };
+        let view = self.view_mut().unwrap();
+        if !view.connected {
+            self.notice = "请先连接（F4）".into();
+            return;
+        }
+        let lines = view.editor.lines();
+        let (row, col) = view.editor.cursor();
+        let text = if let Some((start, end)) = view.editor.selection_range() {
+            let input = lines.join("\n");
+            let (a, b) = (byte_offset(lines, start), byte_offset(lines, end));
+            input[a.min(b)..a.max(b)].trim().to_owned()
+        } else if driver == Driver::Mysql {
+            query::statement(&lines.join("\n"), byte_offset(lines, (row, col))).to_owned()
+        } else {
+            lines[row].trim().to_owned()
+        };
+        if text.is_empty() {
+            self.notice = "请输入查询或命令".into();
+            return;
+        }
+        view.preview = None;
+        view.more_keys = false;
+        self.completion = None;
+        let action = if driver == Driver::Mysql {
+            Action::Sql(text)
+        } else {
+            Action::Command(text)
+        };
+        self.start(action, Purpose::Query);
+    }
+
+    fn complete(&mut self) {
+        if self.busy() {
+            return;
+        }
+        let Some(driver) = self.profile().map(|profile| profile.driver) else {
+            return;
+        };
+        let cluster = self.profile().is_some_and(Profile::cluster);
+        let view = self.view().unwrap();
+        let (row, col) = view.editor.cursor();
+        let before: String = view.editor.lines()[row].chars().take(col).collect();
+        let mut tail: Vec<char> = before
+            .chars()
+            .rev()
+            .take_while(|ch| ch.is_alphanumeric() || "_:{}-".contains(*ch))
+            .collect();
+        tail.reverse();
+        let prefix: String = tail.into_iter().collect();
+        let lead = &before[..before.len() - prefix.len()];
+        let upper = lead.to_ascii_uppercase();
+        let mut dynamic = None;
+        let mut quote_redis = false;
+        let mut values = Vec::new();
+        if driver == Driver::Mysql {
+            let lead_words: Vec<_> = lead.split_whitespace().collect();
+            let last = upper.split_whitespace().last().unwrap_or_default();
+            let expects_table = |word: &str| {
+                ["FROM", "JOIN", "UPDATE", "INTO"]
+                    .iter()
+                    .any(|keyword| word.eq_ignore_ascii_case(keyword))
+            };
+            let qualifier = lead_words.last().and_then(|word| word.strip_suffix('.'));
+            let schema_after_table_keyword = qualifier.filter(|_| {
+                lead_words
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|word| expects_table(word))
+            });
+            if expects_table(last) || schema_after_table_keyword.is_some() {
+                let default_schema = view
+                    .database
+                    .as_deref()
+                    .or_else(|| self.profile().map(|p| p.database.as_str()));
+                for object in &view.objects {
+                    if let Some(schema) = schema_after_table_keyword {
+                        if object.schema.eq_ignore_ascii_case(schema) {
+                            values.push(object.name.clone());
+                        }
+                    } else if object
+                        .name
+                        .to_lowercase()
+                        .starts_with(&prefix.to_lowercase())
+                    {
+                        values.push(if default_schema == Some(object.schema.as_str()) {
+                            object.name.clone()
+                        } else {
+                            object.label()
+                        });
+                    }
+                }
+            } else {
+                let all = view.editor.lines().join(" ");
+                let words: Vec<_> = all.split_whitespace().collect();
+                let table = words
+                    .windows(2)
+                    .find(|pair| pair[0].eq_ignore_ascii_case("FROM"))
+                    .map(|pair| pair[1].trim_matches(|ch| ch == '\x60' || ch == ';'));
+                if (lead.ends_with('.') || matches!(last, "SELECT" | "WHERE" | "BY" | "AND" | "ON"))
+                    && let Some(object) = view.objects.iter().find(|object| {
+                        table.is_some_and(|table| {
+                            object.name.eq_ignore_ascii_case(table)
+                                || object.label().eq_ignore_ascii_case(table)
+                        })
+                    })
+                {
+                    dynamic = Some(Action::CompleteColumns(object.clone()));
+                }
+                values.extend(
+                    [
+                        "SELECT", "FROM", "WHERE", "JOIN", "ORDER BY", "GROUP BY", "LIMIT", "SHOW",
+                        "DESCRIBE", "EXPLAIN", "BEGIN", "COMMIT", "ROLLBACK",
+                    ]
+                    .map(str::to_owned),
+                );
+            }
+        } else if lead.trim().is_empty() {
+            values.extend(
+                [
+                    "GET", "SET", "HGETALL", "HGET", "HSET", "TYPE", "TTL", "SCAN", "LRANGE",
+                    "SMEMBERS", "ZRANGE", "EXISTS", "DEL", "PING", "INFO",
+                ]
+                .map(str::to_owned),
+            );
+            if !cluster {
+                values.push("SELECT".into());
+            }
+        } else {
+            let words = query::redis_args(lead).unwrap_or_default();
+            if words.len() == 1
+                && matches!(
+                    words[0].to_ascii_uppercase().as_str(),
+                    "GET"
+                        | "SET"
+                        | "TYPE"
+                        | "TTL"
+                        | "HGETALL"
+                        | "HGET"
+                        | "HSET"
+                        | "DEL"
+                        | "EXISTS"
+                        | "LRANGE"
+                        | "SMEMBERS"
+                        | "ZRANGE"
+                )
+            {
+                dynamic = Some(Action::CompleteKeys(prefix.clone()));
+                quote_redis = true;
+            } else if words
+                .first()
+                .is_some_and(|word| word.eq_ignore_ascii_case("SCAN"))
+            {
+                values.extend(["MATCH", "COUNT", "TYPE"].map(str::to_owned));
+            } else if words
+                .first()
+                .is_some_and(|word| word.eq_ignore_ascii_case("SET"))
+            {
+                values.extend(["EX", "PX", "NX", "XX", "KEEPTTL"].map(str::to_owned));
+            }
+        }
+        values.retain(|value| {
+            value.to_lowercase().starts_with(&prefix.to_lowercase())
+                || (driver == Driver::Mysql
+                    && value.rsplit_once('.').is_some_and(|(_, name)| {
+                        name.to_lowercase().starts_with(&prefix.to_lowercase())
+                    }))
+        });
+        values.sort();
+        values.dedup();
+        values.truncate(8);
+        let connected = view.connected;
+        self.focus = Focus::Editor;
+        self.completion = Some(Completion {
+            prefix,
+            position: (row, col),
+            values,
+            selected: 0,
+            quote_redis,
+        });
+        if connected && let Some(action) = dynamic {
+            self.start(action, Purpose::Suggest);
+        }
+    }
+
+    fn accept(&mut self, index: usize) {
+        let Some(menu) = self.completion.take() else {
+            return;
+        };
+        let Some(value) = menu.values.get(index) else {
+            return;
+        };
+        let Some(view) = self.view_mut() else {
+            return;
+        };
+        if view.editor.cursor() != menu.position {
+            return;
+        }
+        let (row, col) = menu.position;
+        let start = col.saturating_sub(menu.prefix.chars().count());
+        let tail = view.editor.lines()[row]
+            .chars()
+            .skip(col)
+            .take_while(|ch| ch.is_alphanumeric() || "_:{}-".contains(*ch))
+            .count();
+        view.editor.cancel_selection();
+        view.editor
+            .move_cursor(CursorMove::Jump(row as u16, start as u16));
+        for _ in 0..col - start + tail {
+            view.editor.delete_next_char();
+        }
+        if menu.quote_redis
+            && value
+                .chars()
+                .any(|ch| ch.is_whitespace() || "\\\"'".contains(ch))
+        {
+            if let Ok(quoted) = serde_json::to_string(value) {
+                view.editor.insert_str(quoted);
+            }
+        } else {
+            view.editor.insert_str(value);
+        }
+    }
+
+    fn open_detail(&mut self, row: usize, col: usize) {
+        let Some(view) = self.view() else {
+            return;
+        };
+        let Some(value) = view.grid.rows.get(row).and_then(|row| row.get(col)) else {
+            return;
+        };
+        let raw = value.clone().unwrap_or_else(|| "NULL".into());
+        let json = if raw.trim_start().starts_with(['{', '[']) {
+            serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|value| serde_json::to_string_pretty(&value).ok())
+        } else {
+            None
+        };
+        let title = format!("{} · 第 {} 行", view.grid.columns[col], row + 1);
+        self.modal = Some(Modal::Detail(Detail {
+            title,
+            raw,
+            formatted: json.is_some(),
+            json,
+            scroll: 0,
+        }));
+    }
+
+    fn activate_sidebar(&mut self, item: SidebarItem) {
+        self.selected = Some(item.clone());
+        match item {
+            SidebarItem::Profile(name) => self.select_profile(&name, true),
+            SidebarItem::Schema(name) => {
+                if let Some(view) = self.view_mut()
+                    && !view.expanded.remove(&name)
+                {
+                    view.expanded.insert(name);
+                }
+            }
+            SidebarItem::Object(object) => self.preview(object),
+        }
+    }
+
+    fn save_form(&mut self, form: &mut Form) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.busy(), "请等待当前操作完成");
+        let mut profile = form.build()?;
+        let mut proposed = self.config.clone();
+        let original = form.original.as_deref();
+        let index = original.and_then(|name| {
+            proposed
+                .connections
+                .iter()
+                .position(|profile| profile.name == name)
+        });
+        let old_ref = index.and_then(|index| proposed.connections[index].credential_ref.clone());
+        if !form.secret.is_empty() {
+            profile.password_env = None;
+        }
+        let mut new_ref = None;
+        if form.remember && !form.secret.is_empty() {
+            let reference = uuid::Uuid::new_v4().to_string();
+            profile.credential_ref = Some(reference.clone());
+            new_ref = Some(reference);
+        } else if !form.remember {
+            profile.credential_ref = None;
+        }
+        if let Some(index) = index {
+            proposed.connections[index] = profile.clone();
+        } else {
+            proposed.connections.push(profile.clone());
+        }
+        proposed.validate()?;
+        let old_ref = old_ref
+            .as_deref()
+            .filter(|reference| Some(*reference) != profile.credential_ref.as_deref());
+        self.persist_config(
+            &proposed,
+            old_ref,
+            new_ref
+                .as_deref()
+                .map(|reference| (reference, form.secret.as_str())),
+        )?;
+        self.config = proposed;
+        if let Some(original) = original {
+            self.worker.forget(original);
+            if let Some(mut view) = self.views.remove(original) {
+                view.connected = false;
+                view.transaction = false;
+                view.objects.clear();
+                view.expanded.clear();
+                view.preview = None;
+                view.grid = Grid::default();
+                view.cursor = Cursor::default();
+                view.database = None;
+                view.more_keys = false;
+                view.status = "配置已保存，按 F4 连接".into();
+                self.views.insert(profile.name.clone(), view);
+            }
+            if let Some(secret) = self.secrets.remove(original) {
+                self.secrets.insert(profile.name.clone(), secret);
+            }
+        }
+        if profile.credential_ref.is_some() || profile.password_env.is_some() {
+            self.secrets.remove(&profile.name);
+        } else if !form.secret.is_empty() {
+            self.secrets
+                .insert(profile.name.clone(), std::mem::take(&mut form.secret));
+        }
+        self.select_profile(&profile.name, false);
+        self.notice = "配置已保存，按 F4 连接".into();
+        Ok(())
+    }
+
+    fn persist_config(
+        &self,
+        proposed: &Config,
+        old: Option<&str>,
+        new: Option<(&str, &str)>,
+    ) -> anyhow::Result<()> {
+        proposed.validate()?;
+        let _lock = config::lock(&self.path)?;
+        anyhow::ensure!(
+            config::load(&self.path)? == self.config,
+            "配置已在外部更改，请重新启动后再保存"
+        );
+        if let Some((reference, password)) = new {
+            config::store_password(reference, password)?;
+        }
+        let backup = match old.map(config::take_password).transpose() {
+            Ok(backup) => backup.flatten(),
+            Err(error) => return Err(remove_new_credential(new, error)),
+        };
+        if let Err(error) = config::save(&self.path, proposed) {
+            let restore = old
+                .zip(backup.as_ref())
+                .map(|(reference, password)| config::store_password(reference, password))
+                .transpose();
+            let error = match restore {
+                Ok(_) => error,
+                Err(restore) => error.context(format!("恢复旧凭据失败 · {restore:#}")),
+            };
+            return Err(remove_new_credential(new, error));
+        }
+        Ok(())
+    }
+
+    fn test_form(&mut self, form: &mut Form) {
+        if self.busy() {
+            form.notice = "请等待当前操作完成".into();
+            return;
+        }
+        match form.build() {
+            Ok(profile) => {
+                let password = if form.secret.is_empty() {
+                    form.original
+                        .as_ref()
+                        .and_then(|name| self.secrets.get(name))
+                        .cloned()
+                } else {
+                    Some(form.secret.clone())
+                };
+                let pending = self
+                    .worker
+                    .start(profile.clone(), password, Action::Test, 20, 5);
+                self.job = Some(Job {
+                    owner: profile.name,
+                    purpose: Purpose::Test,
+                    pending,
+                    started: Instant::now(),
+                });
+                form.notice = "正在测试连接…".into();
+            }
+            Err(error) => form.notice = format!("{error:#}"),
+        }
+    }
+
+    pub fn manage_items(&self) -> [&'static str; 3] {
+        let connected = self.view().is_some_and(|view| view.connected);
+        [
+            if connected { "断开连接" } else { "重连" },
+            "清除凭据",
+            "删除连接",
+        ]
+    }
+
+    fn execute_manage(&mut self, selected: usize) {
+        match selected {
+            0 if self.view().is_some_and(|view| view.connected) => {
+                self.start(Action::Disconnect, Purpose::Disconnect)
+            }
+            0 => self.start(Action::Connect, Purpose::Connect),
+            1 => self.modal = Some(Modal::Confirm(Confirmation::Credentials)),
+            2 => self.modal = Some(Modal::Confirm(Confirmation::Remove)),
+            _ => {}
+        }
+    }
+
+    fn confirm(&mut self, target: Confirmation) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.busy(), "请等待当前操作完成");
+        let Some(profile) = self.profile().cloned() else {
+            return Ok(());
+        };
+        let mut proposed = self.config.clone();
+        match target {
+            Confirmation::Remove => proposed
+                .connections
+                .retain(|item| item.name != profile.name),
+            Confirmation::Credentials => {
+                if let Some(item) = proposed
+                    .connections
+                    .iter_mut()
+                    .find(|item| item.name == profile.name)
+                {
+                    item.credential_ref = None;
+                    item.password_env = None;
+                }
+            }
+        }
+        self.persist_config(&proposed, profile.credential_ref.as_deref(), None)?;
+        self.config = proposed;
+        self.secrets.remove(&profile.name);
+        if matches!(target, Confirmation::Remove) {
+            self.worker.forget(&profile.name);
+            self.views.remove(&profile.name);
+            self.active = None;
+            self.selected = None;
+            if let Some(next) = self
+                .config
+                .connections
+                .first()
+                .map(|item| item.name.clone())
+            {
+                self.select_profile(&next, false);
+            }
+        }
+        self.notice = if matches!(target, Confirmation::Remove) {
+            "连接已删除"
+        } else {
+            "凭据已清除"
+        }
+        .into();
+        Ok(())
+    }
+
+    pub fn on_event(&mut self, event: Input) {
+        match event {
+            Input::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
+            Input::Paste(text) => match &mut self.modal {
+                Some(Modal::Form(form)) => form.paste(text),
+                Some(Modal::Filter(prefix)) => {
+                    prefix.extend(text.chars().filter(|ch| !ch.is_control()))
+                }
+                None if self.focus == Focus::Editor => {
+                    self.completion = None;
+                    if let Some(view) = self.view_mut() {
+                        let text: String = text
+                            .replace("\r\n", "\n")
+                            .replace('\r', "\n")
+                            .chars()
+                            .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+                            .collect();
+                        view.editor.insert_str(text);
+                    }
+                }
+                _ => {}
+            },
+            Input::Mouse(mouse) => {
+                let hit = self
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|(rect, _)| rect.contains((mouse.column, mouse.row).into()))
+                    .map(|(_, action)| action.clone());
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some(action) = hit {
+                            self.click(action);
+                        }
+                    }
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        let dy = if mouse.kind == MouseEventKind::ScrollUp {
+                            -3
+                        } else {
+                            3
+                        };
+                        if let Some(modal) = &mut self.modal {
+                            match modal {
+                                Modal::Detail(detail) => {
+                                    detail.scroll = detail.scroll.saturating_add_signed(dy as i16)
+                                }
+                                Modal::Structure { scroll, .. } => {
+                                    *scroll = scroll.saturating_add_signed(dy as i16)
+                                }
+                                Modal::Form(form) => {
+                                    form.selected = form
+                                        .selected
+                                        .saturating_add_signed(dy)
+                                        .min(form.fields().len() - 1)
+                                }
+                                _ => {}
+                            }
+                        } else if matches!(hit, Some(Click::Sidebar(_))) {
+                            self.sidebar_move(dy);
+                        } else if matches!(hit, Some(Click::Detail(_, _))) {
+                            self.move_results(
+                                if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                    0
+                                } else {
+                                    dy
+                                },
+                                if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                    dy
+                                } else {
+                                    0
+                                },
+                            );
+                        }
+                    }
+                    MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+                        if self.modal.is_none() && matches!(hit, Some(Click::Detail(_, _))) =>
+                    {
+                        self.move_results(
+                            0,
+                            if mouse.kind == MouseEventKind::ScrollLeft {
+                                -1
+                            } else {
+                                1
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sidebar_move(&mut self, delta: isize) {
+        let items = self.sidebar_items();
+        if items.is_empty() {
+            return;
+        }
+        let index = self
+            .selected
+            .as_ref()
+            .and_then(|selected| items.iter().position(|item| item.matches(selected)))
+            .unwrap_or(0);
+        self.selected =
+            Some(items[index.saturating_add_signed(delta).min(items.len() - 1)].clone());
+    }
+
+    fn move_results(&mut self, dy: isize, dx: isize) {
+        if let Some(view) = self.view_mut() {
+            view.cursor
+                .move_by(dy, dx, view.grid.rows.len(), view.grid.columns.len());
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::F(10)
+            || (key.code == KeyCode::Char('c')
+                && key.modifiers == KeyModifiers::CONTROL
+                && self.focus != Focus::Editor)
+        {
+            self.exit = true;
+            return;
+        }
+        if self.modal.is_some() {
+            if key.code == KeyCode::Esc {
+                self.close_modal();
+            } else {
+                self.modal_key(key);
+            }
+            return;
+        }
+        if let Some(menu) = &mut self.completion {
+            match key.code {
+                KeyCode::Up => {
+                    menu.selected = menu.selected.saturating_sub(1);
+                    return;
+                }
+                KeyCode::Down => {
+                    menu.selected = (menu.selected + 1).min(menu.values.len().saturating_sub(1));
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Enter if !menu.values.is_empty() => {
+                    let index = menu.selected;
+                    self.accept(index);
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.completion = None;
+                    return;
+                }
+                _ => self.completion = None,
+            }
+        }
+        let action = match key.code {
+            KeyCode::F(1) => {
+                self.modal = Some(Modal::Help);
+                return;
+            }
+            KeyCode::F(2) => Some(Click::New),
+            KeyCode::F(3) => Some(Click::Edit),
+            KeyCode::F(4) => {
+                if !self.view().is_some_and(|view| view.connected) {
+                    self.start(Action::Connect, Purpose::Connect);
+                }
+                return;
+            }
+            KeyCode::F(5) => Some(Click::Run),
+            KeyCode::F(6) => Some(Click::Limit),
+            KeyCode::F(7) => Some(Click::Timeout),
+            KeyCode::F(8) => Some(Click::Structure),
+            KeyCode::F(9) if key.modifiers.contains(KeyModifiers::SHIFT) => Some(Click::Previous),
+            KeyCode::F(9) => Some(Click::Next),
+            KeyCode::F(11) => Some(Click::Refresh),
+            KeyCode::F(12) => Some(Click::Manage),
+            KeyCode::Char(' ') | KeyCode::Null if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(Click::Complete)
+            }
+            KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(Click::Filter)
+            }
+            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(Click::Collapse)
+            }
+            KeyCode::Esc if self.cancellable() => Some(Click::Stop),
+            _ => None,
+        };
+        if let Some(action) = action {
+            self.click(action);
+            return;
+        }
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            let backwards =
+                key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+            self.focus = match (self.focus, backwards, self.sidebar) {
+                (Focus::Sidebar, false, _)
+                | (Focus::Results, true, _)
+                | (Focus::Results, false, false) => Focus::Editor,
+                (Focus::Sidebar, true, _)
+                | (Focus::Editor, false, _)
+                | (Focus::Editor, true, false) => Focus::Results,
+                _ => Focus::Sidebar,
+            };
+            return;
+        }
+        match self.focus {
+            Focus::Sidebar => match key.code {
+                KeyCode::Up => self.sidebar_move(-1),
+                KeyCode::Down => self.sidebar_move(1),
+                KeyCode::Enter | KeyCode::Right => {
+                    if let Some(item) = self.selected.clone() {
+                        self.activate_sidebar(item);
+                    }
+                }
+                _ => {}
+            },
+            Focus::Editor => {
+                if let Some(view) = self.view_mut() {
+                    view.editor.input(key);
+                }
+            }
+            Focus::Results => {
+                let page = self.view().map_or(1, |view| view.cursor.height.max(1)) as isize;
+                match key.code {
+                    KeyCode::Up => self.move_results(-1, 0),
+                    KeyCode::Down => self.move_results(1, 0),
+                    KeyCode::Left => self.move_results(0, -1),
+                    KeyCode::Right => self.move_results(0, 1),
+                    KeyCode::PageUp => self.move_results(-page, 0),
+                    KeyCode::PageDown => self.move_results(page, 0),
+                    KeyCode::Enter => {
+                        if let Some(view) = self.view() {
+                            self.open_detail(view.cursor.row, view.cursor.col);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn close_modal(&mut self) {
+        if let Some(job) = self
+            .job
+            .as_mut()
+            .filter(|job| matches!(job.purpose, Purpose::Test))
+        {
+            job.pending.cancel();
+        } else {
+            self.modal = None;
+        }
+    }
+
+    fn modal_key(&mut self, key: KeyEvent) {
+        let Some(modal) = self.modal.take() else {
+            return;
+        };
+        match modal {
+            Modal::Form(mut form) => {
+                match key.code {
+                    KeyCode::F(5) => self.test_form(&mut form),
+                    KeyCode::F(2) | KeyCode::Enter => match self.save_form(&mut form) {
+                        Ok(()) => return,
+                        Err(error) => form.notice = format!("{error:#}"),
+                    },
+                    KeyCode::Tab | KeyCode::Down => {
+                        form.selected = (form.selected + 1) % form.fields().len()
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        form.selected =
+                            (form.selected + form.fields().len() - 1) % form.fields().len()
+                    }
+                    _ => form.input(key),
+                }
+                self.modal = Some(Modal::Form(form));
+            }
+            Modal::Structure {
+                object,
+                data,
+                mut scroll,
+                mut left,
+            } => {
+                match key.code {
+                    KeyCode::Right => left = (left + 1).min(5),
+                    KeyCode::Left => left = left.saturating_sub(1),
+                    _ => {
+                        scroll = scroll
+                            .saturating_add_signed(scroll_delta(key.code))
+                            .min(data.fields.len().max(data.indexes.len()) as u16)
+                    }
+                }
+                self.modal = Some(Modal::Structure {
+                    object,
+                    data,
+                    scroll,
+                    left,
+                });
+            }
+            Modal::Detail(mut detail) => {
+                if matches!(key.code, KeyCode::Tab | KeyCode::Char('j' | 'r'))
+                    && detail.json.is_some()
+                {
+                    detail.formatted = match key.code {
+                        KeyCode::Char('j') => true,
+                        KeyCode::Char('r') => false,
+                        _ => !detail.formatted,
+                    };
+                    detail.scroll = 0;
+                } else {
+                    detail.scroll = detail.scroll.saturating_add_signed(scroll_delta(key.code));
+                }
+                self.modal = Some(Modal::Detail(detail));
+            }
+            Modal::Manage(mut selected) => {
+                match key.code {
+                    KeyCode::Enter => {
+                        self.execute_manage(selected);
+                        return;
+                    }
+                    KeyCode::Up => selected = selected.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % 3,
+                    _ => {}
+                }
+                self.modal = Some(Modal::Manage(selected));
+            }
+            Modal::Confirm(target) => {
+                if key.code == KeyCode::Enter || key.code == KeyCode::Char('y') {
+                    if let Err(error) = self.confirm(target) {
+                        self.notice = format!("{error:#}");
+                    }
+                } else {
+                    self.modal = Some(Modal::Confirm(target));
+                }
+            }
+            Modal::Filter(mut prefix) => {
+                match key.code {
+                    KeyCode::Backspace => {
+                        prefix.pop();
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL) && !ch.is_control() =>
+                    {
+                        prefix.push(ch)
+                    }
+                    KeyCode::Enter => {
+                        if let Some(view) = self.view_mut() {
+                            view.prefix = prefix.clone();
+                            view.preview = None;
+                            view.more_keys = false;
+                        }
+                        self.start(Action::Scan(Some(prefix)), Purpose::Scan);
+                        return;
+                    }
+                    _ => {}
+                }
+                self.modal = Some(Modal::Filter(prefix));
+            }
+            Modal::Help => self.modal = Some(Modal::Help),
+        }
+    }
+
+    fn click(&mut self, action: Click) {
+        if self.modal.is_some() {
+            match action {
+                Click::Close => self.close_modal(),
+                Click::Save => self.modal_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)),
+                Click::Test => self.modal_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)),
+                Click::FormField(index) => {
+                    if let Some(Modal::Form(form)) = &mut self.modal {
+                        form.selected = index;
+                    }
+                }
+                Click::ManageItem(index) => {
+                    self.modal = None;
+                    self.execute_manage(index);
+                }
+                Click::Format | Click::Raw => {
+                    if let Some(Modal::Detail(detail)) = &mut self.modal {
+                        detail.formatted = matches!(action, Click::Format);
+                        detail.scroll = 0;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        match action {
+            Click::Sidebar(item) => {
+                self.focus = Focus::Sidebar;
+                self.activate_sidebar(item);
+            }
+            Click::Editor => {
+                self.focus = Focus::Editor;
+                self.completion = None;
+            }
+            Click::New => self.modal = Some(Modal::Form(Box::new(Form::new(None)))),
+            Click::Edit => {
+                if let Some(profile) = self.profile() {
+                    self.modal = Some(Modal::Form(Box::new(Form::new(Some(profile)))));
+                }
+            }
+            Click::Manage => {
+                if self.active.is_some() {
+                    self.modal = Some(Modal::Manage(0));
+                }
+            }
+            Click::Run => self.run(),
+            Click::Stop => {
+                if let Some(job) = &mut self.job {
+                    job.pending.cancel();
+                }
+            }
+            Click::Complete => self.complete(),
+            Click::Limit if !self.busy() => {
+                if let Some(view) = self.view_mut() {
+                    view.limit = cycle(&query::LIMITS, view.limit);
+                }
+            }
+            Click::Timeout if !self.busy() => {
+                if let Some(view) = self.view_mut() {
+                    view.timeout = cycle(&query::TIMEOUTS, view.timeout);
+                }
+            }
+            Click::Structure => {
+                if let Some(object) = self
+                    .view()
+                    .filter(|view| view.connected)
+                    .and_then(|view| view.preview.as_ref())
+                    .map(|preview| preview.object.clone())
+                {
+                    self.start(
+                        Action::Structure(object.clone()),
+                        Purpose::Structure(object),
+                    );
+                }
+            }
+            Click::Next => self.page(true),
+            Click::Previous => self.page(false),
+            Click::Filter => {
+                if self
+                    .profile()
+                    .is_some_and(|profile| profile.driver == Driver::Redis)
+                    && let Some(view) = self.view().filter(|view| view.connected)
+                {
+                    self.modal = Some(Modal::Filter(view.prefix.clone()));
+                }
+            }
+            Click::Refresh => {
+                if self
+                    .profile()
+                    .is_some_and(|profile| profile.driver == Driver::Mysql)
+                    && self.view().is_some_and(|view| view.connected)
+                {
+                    self.start(Action::Objects, Purpose::Objects);
+                }
+            }
+            Click::Collapse => {
+                self.sidebar = !self.sidebar;
+                self.focus = if self.sidebar {
+                    Focus::Sidebar
+                } else {
+                    Focus::Editor
+                };
+            }
+            Click::Quit => self.exit = true,
+            Click::Detail(row, col) => {
+                self.focus = Focus::Results;
+                if let Some(view) = self.view_mut() {
+                    view.cursor.row = row;
+                    view.cursor.col = col;
+                }
+                self.open_detail(row, col);
+            }
+            Click::Suggestion(index) => self.accept(index),
+            _ => {}
+        }
+    }
+}
+
+fn remove_new_credential(new: Option<(&str, &str)>, error: anyhow::Error) -> anyhow::Error {
+    match new
+        .map(|(reference, _)| config::clear_password(reference))
+        .transpose()
+    {
+        Ok(_) => error,
+        Err(cleanup) => error.context(format!("回滚新凭据失败 · {cleanup:#}")),
+    }
+}
+
+fn byte_offset(lines: &[String], (row, col): (usize, usize)) -> usize {
+    lines[..row]
+        .iter()
+        .map(|line| line.len() + 1)
+        .sum::<usize>()
+        + lines[row]
+            .char_indices()
+            .nth(col)
+            .map_or(lines[row].len(), |(index, _)| index)
+}
+
+fn cycle<T: Copy + PartialEq>(values: &[T], value: T) -> T {
+    values[(values.iter().position(|item| *item == value).unwrap_or(0) + 1) % values.len()]
+}
+
+fn scroll_delta(key: KeyCode) -> i16 {
+    match key {
+        KeyCode::Up => -1,
+        KeyCode::Down => 1,
+        KeyCode::PageUp => -12,
+        KeyCode::PageDown => 12,
+        KeyCode::Home => i16::MIN,
+        KeyCode::End => i16::MAX,
+        _ => 0,
+    }
+}

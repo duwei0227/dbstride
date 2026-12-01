@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DBStride 查询结果交互原型</title>
+<style>
+  #dbstride-results-review {
+    color-scheme: light dark;
+    --ds-bg: light-dark(#fafcfd, #151a21);
+    --ds-input: light-dark(#eef5f8, #202a35);
+    --ds-ink: light-dark(#202b36, #e7edf4);
+    --ds-muted: light-dark(#43586b, #aab9c9);
+    --ds-line: light-dark(#bdccd8, #435265);
+    --ds-accent: light-dark(#07516c, #91def8);
+    --ds-active: light-dark(#def1fa, #223b49);
+    --ds-active-ink: light-dark(#123648, #d9f4ff);
+    --ds-error: light-dark(#9d241e, #ffada5);
+    color: var(--ds-ink);
+    font: 14px/1.65 ui-monospace, "SFMono-Regular", Consolas, monospace;
+  }
+  #dbstride-results-review * { box-sizing: border-box; }
+  #dbstride-results-review [hidden] { display: none !important; }
+  #dbstride-results-review :is(button, textarea) { font: inherit; }
+  #dbstride-results-review button {
+    color: var(--ds-ink);
+    background: var(--ds-bg);
+    border: 1px solid var(--ds-line);
+    border-radius: 4px;
+    padding: 3px 9px;
+    cursor: pointer;
+  }
+  #dbstride-results-review button:hover,
+  #dbstride-results-review button[aria-pressed="true"] {
+    background: var(--ds-active);
+    color: var(--ds-active-ink);
+    border-color: var(--ds-accent);
+  }
+  #dbstride-results-review button.primary {
+    background: var(--ds-accent);
+    color: var(--ds-bg);
+    border-color: var(--ds-accent);
+  }
+  #dbstride-results-review button:disabled { opacity: .55; cursor: default; }
+  #dbstride-results-review .examples {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 9px;
+  }
+  #dbstride-results-review .examples > span { color: var(--ds-muted); margin-inline-end: 3px; }
+  #dbstride-results-review .terminal { background: var(--ds-bg); border: 1px solid var(--ds-line); }
+  #dbstride-results-review .editor, #dbstride-results-review .result { padding: 10px 13px; }
+  #dbstride-results-review .editor { border-bottom: 1px solid var(--ds-line); }
+  #dbstride-results-review .editor-head, #dbstride-results-review .context,
+  #dbstride-results-review .actions, #dbstride-results-review .settings {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px 11px;
+  }
+  #dbstride-results-review .editor-head { justify-content: space-between; }
+  #dbstride-results-review .context { overflow-wrap: anywhere; }
+  #dbstride-results-review .actions, #dbstride-results-review .settings { margin-inline-start: auto; justify-content: flex-end; }
+  #dbstride-results-review .settings { margin-top: 5px; color: var(--ds-muted); }
+  #dbstride-results-review .completion-hint { margin-inline-end: auto; }
+  #dbstride-results-review #ds-review-target, #dbstride-results-review .muted { color: var(--ds-muted); }
+  #dbstride-results-review .autocommit { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+  #dbstride-results-review .autocommit input { margin: 0; accent-color: var(--ds-accent); }
+  #dbstride-results-review kbd { font: inherit; opacity: .88; }
+  #dbstride-results-review textarea {
+    display: block;
+    width: 100%;
+    resize: none;
+    background: var(--ds-input);
+    border: 1px solid var(--ds-line);
+    border-radius: 4px;
+    color: var(--ds-ink);
+    padding: 6px 9px;
+    margin-top: 7px;
+  }
+  #dbstride-results-review .result { min-height: 185px; }
+  #dbstride-results-review h3 { font: inherit; font-weight: 600; margin: 0 0 6px; }
+  #dbstride-results-review p { margin: 3px 0; }
+  #dbstride-results-review .table-scroll { overflow-x: auto; }
+  #dbstride-results-review table { width: 100%; border-collapse: collapse; }
+  #dbstride-results-review :is(th, td) { text-align: left; padding: 3px 9px; border-bottom: 1px solid var(--ds-line); }
+  #dbstride-results-review th { color: var(--ds-accent); background: var(--ds-input); font-weight: 600; }
+  #dbstride-results-review .single-value { width: min(100%, 360px); table-layout: fixed; overflow-wrap: anywhere; }
+  #dbstride-results-review .single-value th:first-child { width: 60%; }
+  #dbstride-results-review .scalar { color: var(--ds-accent); font-weight: 600; }
+  #dbstride-results-review .empty { padding-top: 8px; color: var(--ds-muted); }
+  #dbstride-results-review .separator { margin: 0 8px; color: var(--ds-muted); }
+  #dbstride-results-review .write-actions { display: flex; gap: 6px; margin-top: 7px; }
+  #dbstride-results-review .error strong { color: var(--ds-error); }
+  #dbstride-results-review .error details { margin-top: 6px; }
+  #dbstride-results-review summary { cursor: pointer; color: var(--ds-accent); }
+  #dbstride-results-review pre { margin: 3px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #dbstride-results-review dialog {
+    width: min(410px, calc(100% - 28px));
+    background: var(--ds-bg);
+    color: var(--ds-ink);
+    border: 1px solid var(--ds-accent);
+    padding: 13px;
+  }
+  #dbstride-results-review dialog::backdrop { background: #0b15277a; }
+  #dbstride-results-review dialog .actions { margin-top: 11px; }
+</style>
+</head>
+<body>
+<div id="dbstride-results-review">
+  <div class="examples" role="group" aria-label="结果示例">
+    <span>结果示例</span>
+    <button type="button" data-example="table" aria-pressed="true">多列表格</button>
+    <button type="button" data-example="column" aria-pressed="false">单列表格</button>
+    <button type="button" data-example="value" aria-pressed="false">单值</button>
+    <button type="button" data-example="empty" aria-pressed="false">空结果</button>
+    <button type="button" data-example="write" aria-pressed="false">写入回执</button>
+    <button type="button" data-example="error" aria-pressed="false">错误</button>
+  </div>
+  <div class="terminal" aria-label="DBStride 查询区">
+    <section class="editor" aria-labelledby="ds-review-editor-title">
+      <div class="editor-head">
+        <div class="context">
+          <span id="ds-review-editor-title">SQL 编辑器</span>
+          <span id="ds-review-target">test / app</span>
+        </div>
+        <div class="actions">
+          <button type="button" class="primary" data-action="run">执行 <kbd>F5</kbd></button>
+          <button type="button" disabled>停止等待</button>
+          <label class="autocommit"><input id="ds-review-autocommit" type="checkbox"><span>自动提交</span></label>
+        </div>
+      </div>
+      <textarea id="ds-review-sql" rows="2" aria-label="示例 SQL" spellcheck="false" readonly>SELECT id, name, status
+FROM users ORDER BY id;</textarea>
+      <div class="settings"><span class="completion-hint">补全 Ctrl+Space</span><span>行数上限 20</span><span>超时 5s</span></div>
+    </section>
+    <section class="result" aria-labelledby="ds-review-heading">
+      <h3 id="ds-review-heading">查询结果</h3>
+      <div id="ds-review-result" aria-live="polite"></div>
+    </section>
+  </div>
+
+  <template id="ds-review-table">
+    <div class="table-scroll">
+      <table aria-label="users 查询结果">
+        <thead><tr><th scope="col">id</th><th scope="col">name</th><th scope="col">status</th></tr></thead>
+        <tbody>
+          <tr><td>1</td><td>Alice</td><td>active</td></tr>
+          <tr><td>2</td><td>Bob</td><td>active</td></tr>
+          <tr><td>3</td><td>Chen</td><td>inactive</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </template>
+  <template id="ds-review-column">
+    <div class="table-scroll">
+      <table aria-label="数据库查询结果">
+        <thead><tr><th scope="col">Database</th></tr></thead>
+        <tbody>
+          <tr><td>information_schema</td></tr>
+          <tr><td>mysql</td></tr>
+          <tr><td>performance_schema</td></tr>
+          <tr><td>sys</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </template>
+  <template id="ds-review-value">
+    <div class="table-scroll">
+      <table class="single-value" aria-label="单值查询结果">
+        <thead><tr><th scope="col">字段</th><th scope="col">值</th></tr></thead>
+        <tbody><tr><td>user_count</td><td class="scalar">42</td></tr></tbody>
+      </table>
+    </div>
+  </template>
+  <template id="ds-review-empty">
+    <div class="table-scroll">
+      <table aria-label="空查询的列">
+        <thead><tr><th scope="col">id</th><th scope="col">name</th></tr></thead>
+      </table>
+    </div>
+    <p class="empty">没有匹配的数据</p>
+  </template>
+  <template id="ds-review-write">
+    <div class="write">
+      <p><strong>更新成功</strong><span class="separator" aria-hidden="true">·</span><span data-write-state></span></p>
+      <p class="muted">影响 1 行</p>
+      <div class="write-actions" data-write-actions hidden>
+        <button type="button" data-action="commit">提交</button>
+        <button type="button" data-action="rollback">回滚</button>
+      </div>
+    </div>
+  </template>
+  <template id="ds-review-error">
+    <div class="error">
+      <p><strong>未选择数据库</strong></p>
+      <p class="muted">先执行 <code>USE app;</code>，或在 SQL 中使用 <code>app.users</code>。</p>
+      <details><summary>错误详情</summary><pre>MySQL 1046 · SQLSTATE 3D000
+No database selected</pre></details>
+    </div>
+  </template>
+  <dialog id="ds-review-confirm" aria-labelledby="ds-review-confirm-title">
+    <h3 id="ds-review-confirm-title">开启自动提交</h3>
+    <p>开启后，MySQL 会提交当前待处理的事务。</p>
+    <div class="actions">
+      <button type="button" data-action="cancel-enable" autofocus>取消</button>
+      <button type="button" class="primary" data-action="enable">提交并开启</button>
+    </div>
+  </dialog>
+</div>
+<script>
+(() => {
+  const root = document.getElementById("dbstride-results-review");
+  const find = (selector) => root.querySelector(selector);
+  const result = find("#ds-review-result");
+  const sql = find("#ds-review-sql");
+  const target = find("#ds-review-target");
+  const auto = find("#ds-review-autocommit");
+  const confirm = find("#ds-review-confirm");
+
+  const queries = {
+    table: "SELECT id, name, status\nFROM users ORDER BY id;",
+    column: "SHOW DATABASES;",
+    value: "SELECT COUNT(*) AS user_count FROM users;",
+    empty: "SELECT id, name FROM users WHERE id = -1;",
+    write: "UPDATE users SET status = 'active' WHERE id = 3;",
+    error: "SELECT * FROM users;"
+  };
+  let scene = "table";
+  let pending = false;
+  let writeOutcome = "";
+
+  function render() {
+    for (const button of root.querySelectorAll("[data-example]")) {
+      button.setAttribute("aria-pressed", String(button.dataset.example === scene));
+    }
+    sql.value = queries[scene];
+    target.textContent = scene === "error" || scene === "column" ? "test / 默认库未选" : "test / app";
+    result.replaceChildren(find("#ds-review-" + scene).content.cloneNode(true));
+    if (scene === "write") {
+      const rolledBack = writeOutcome === "已回滚";
+      find("[data-write-state]").textContent = writeOutcome;
+      find("[data-write-state]").hidden = rolledBack;
+      find(".separator").hidden = rolledBack;
+      find("[data-write-actions]").hidden = !pending;
+      find(".write strong").textContent = rolledBack ? "更新已回滚" : "更新成功";
+      find(".write .muted").hidden = rolledBack;
+    }
+  }
+
+  function execute() {
+    if (scene === "write") {
+      pending = !auto.checked;
+      writeOutcome = pending ? "待提交" : "已提交";
+    }
+    render();
+  }
+
+  auto.addEventListener("change", () => {
+    if (auto.checked && pending) {
+      auto.checked = false;
+      confirm.showModal();
+    }
+  });
+
+  root.addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    if (!button) return;
+    if (button.dataset.example) {
+      scene = button.dataset.example;
+      if (scene === "write" && !writeOutcome) execute();
+      else render();
+      return;
+    }
+    switch (button.dataset.action) {
+      case "run":
+        execute();
+        break;
+      case "commit":
+      case "rollback":
+        pending = false;
+        writeOutcome = button.dataset.action === "commit" ? "已提交" : "已回滚";
+        render();
+        break;
+      case "enable":
+        pending = false;
+        auto.checked = true;
+        writeOutcome = "已提交";
+        confirm.close();
+        render();
+        auto.focus();
+        break;
+      case "cancel-enable":
+        confirm.close();
+        auto.focus();
+        break;
+    }
+  });
+
+  root.addEventListener("keydown", (event) => {
+    if (event.key === "F5" && !confirm.open) {
+      event.preventDefault();
+      execute();
+    }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

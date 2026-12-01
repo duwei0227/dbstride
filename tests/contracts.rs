@@ -23,6 +23,16 @@ fn selects_the_statement_under_the_cursor_and_preserves_quoted_delimiters() {
 }
 
 #[test]
+fn mysql_statement_boundaries_accept_both_semicolons() {
+    let sql = "SELECT 'a；b;c'； /* ;； */ SELECT `x；y`;";
+    let script = format!("{sql}；; -- trailing comment；");
+    let statements: Vec<_> = query::sql_commands(&script).collect();
+    assert_eq!(statements, ["SELECT 'a；b;c'", "/* ;； */ SELECT `x；y`"]);
+    assert_eq!(query::statement(sql, sql.len()), statements[1]);
+    assert!(query::single_sql(sql).is_err());
+}
+
+#[test]
 fn redis_arguments_preserve_empty_strings_and_spaces() {
     assert_eq!(
         query::redis_args(r#"SET "user profile" """#).unwrap(),

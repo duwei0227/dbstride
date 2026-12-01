@@ -11,7 +11,7 @@ use dbstride::{
 };
 use ratatui::layout::Rect;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     time::Instant,
 };
@@ -49,6 +49,8 @@ pub enum Click {
     Edit,
     Manage,
     Run,
+    RunStatement,
+    ResultTab(usize),
     Autocommit,
     ConfirmAutocommit,
     Commit,
@@ -133,10 +135,33 @@ pub enum ReceiptState {
     Unknown,
 }
 
-pub struct View {
-    pub editor: TextArea<'static>,
+#[derive(Default)]
+pub struct QueryResult {
     pub grid: Grid,
     pub cursor: Cursor,
+    pub status: String,
+    pub receipt: Option<Receipt>,
+    pub error: Option<Failure>,
+    pub truncated: bool,
+    pub running: bool,
+}
+
+pub struct ResultTab {
+    pub command: String,
+    pub result: QueryResult,
+}
+
+#[derive(Default)]
+pub struct ScriptResults {
+    pub tabs: Vec<ResultTab>,
+    pub selected: usize,
+    remaining: VecDeque<String>,
+}
+
+pub struct View {
+    pub editor: TextArea<'static>,
+    pub result: QueryResult,
+    pub script: ScriptResults,
     pub objects: Vec<Object>,
     pub expanded: HashSet<String>,
     pub connected: bool,
@@ -145,10 +170,6 @@ pub struct View {
     pub database: Option<String>,
     pub limit: usize,
     pub timeout: u64,
-    pub status: String,
-    pub receipt: Option<Receipt>,
-    pub error: Option<Failure>,
-    pub truncated: bool,
     pub preview: Option<Preview>,
     pub more_keys: bool,
     pub prefix: String,
@@ -162,11 +183,11 @@ impl Default for View {
         editor.set_cursor_line_style(ratatui::style::Style::default());
         Self {
             editor,
-            grid: Grid::default(),
-            receipt: None,
-            error: None,
-            truncated: false,
-            cursor: Cursor::default(),
+            result: QueryResult {
+                status: "请选择连接".into(),
+                ..QueryResult::default()
+            },
+            script: ScriptResults::default(),
             objects: Vec::new(),
             expanded: HashSet::new(),
             connected: false,
@@ -175,10 +196,44 @@ impl Default for View {
             database: None,
             limit: 20,
             timeout: 5,
-            status: "请选择连接".into(),
             preview: None,
             more_keys: false,
             prefix: String::new(),
+        }
+    }
+}
+
+impl View {
+    pub fn shown_result(&self) -> &QueryResult {
+        self.script
+            .tabs
+            .get(self.script.selected)
+            .map_or(&self.result, |tab| &tab.result)
+    }
+
+    pub fn shown_result_mut(&mut self) -> &mut QueryResult {
+        self.script
+            .tabs
+            .get_mut(self.script.selected)
+            .map_or(&mut self.result, |tab| &mut tab.result)
+    }
+
+    fn job_result(&mut self, purpose: &Purpose) -> &mut QueryResult {
+        match purpose {
+            Purpose::Sql(index) => &mut self.script.tabs[*index].result,
+            _ => &mut self.result,
+        }
+    }
+
+    fn settle_receipts(&mut self, state: ReceiptState) {
+        for result in std::iter::once(&mut self.result)
+            .chain(self.script.tabs.iter_mut().map(|tab| &mut tab.result))
+        {
+            if let Some(receipt) = &mut result.receipt
+                && receipt.state == ReceiptState::Pending
+            {
+                receipt.state = state;
+            }
         }
     }
 }
@@ -537,6 +592,7 @@ enum Purpose {
     Disconnect,
     Objects,
     Query,
+    Sql(usize),
     Transaction(TransactionAction),
     Preview,
     Structure(Object),
@@ -685,29 +741,34 @@ impl App {
             self.notice = "正在等待当前操作".into();
             return;
         }
-        let Some(profile) = self.profile().cloned() else {
+        let Some(owner) = self.active.clone() else {
             self.notice = "请先新建连接（F2）".into();
             return;
         };
-        let secret = self.secrets.get(&profile.name).cloned();
-        let view = self
-            .views
-            .get_mut(&profile.name)
-            .expect("active profile has view");
+        self.start_for(owner, action, purpose);
+    }
+
+    fn start_for(&mut self, owner: String, action: Action, purpose: Purpose) {
+        let profile = self
+            .profile_named(&owner)
+            .expect("job owner has a profile")
+            .clone();
+        let secret = self.secrets.get(&owner).cloned();
+        let view = self.views.get_mut(&owner).expect("job owner has a view");
         if matches!(purpose, Purpose::Query | Purpose::Preview | Purpose::Scan) {
-            view.grid = Grid::default();
-            view.cursor = Cursor::default();
-            view.receipt = None;
-            view.truncated = false;
+            view.result = QueryResult::default();
+            view.script = ScriptResults::default();
         }
-        view.error = None;
-        view.status = match purpose {
+        let status = match purpose {
             Purpose::Connect => "正在连接…",
             Purpose::Objects => "正在读取对象…",
             Purpose::Suggest => "正在补全…",
             _ => "正在等待…",
-        }
-        .into();
+        };
+        let result = view.job_result(&purpose);
+        result.error = None;
+        result.status = status.into();
+        result.running = true;
         let limit = if matches!(purpose, Purpose::Preview) {
             view.preview
                 .as_ref()
@@ -717,14 +778,16 @@ impl App {
         };
         let pending = self
             .worker
-            .start(profile.clone(), secret, action, limit, view.timeout);
+            .start(profile, secret, action, limit, view.timeout);
+        if self.active.as_ref() == Some(&owner) {
+            self.notice.clear();
+        }
         self.job = Some(Job {
-            owner: profile.name,
+            owner,
             purpose,
             pending,
             started: Instant::now(),
         });
-        self.notice.clear();
     }
 
     pub fn poll(&mut self) -> bool {
@@ -737,21 +800,56 @@ impl App {
             match event.update {
                 Update::Columns(columns) => {
                     if let Some(view) = self.views.get_mut(&job.owner) {
-                        view.grid.columns = columns;
+                        view.job_result(&job.purpose).grid.columns = columns;
                     }
                 }
                 Update::Rows(rows) => {
                     if let Some(view) = self.views.get_mut(&job.owner) {
-                        view.grid.rows.extend(rows);
+                        view.job_result(&job.purpose).grid.rows.extend(rows);
                     }
                 }
                 Update::Finished { result, connected } => {
                     let job = self.job.take().unwrap();
+                    let next =
+                        if matches!(job.purpose, Purpose::Sql(_)) && connected && result.is_ok() {
+                            Some(job.owner.clone())
+                        } else {
+                            None
+                        };
                     self.finish(job, result, connected);
+                    if let Some(owner) = next {
+                        self.run_next_sql(owner);
+                    }
                 }
             }
         }
         updated
+    }
+
+    fn run_next_sql(&mut self, owner: String) {
+        let script = &mut self
+            .views
+            .get_mut(&owner)
+            .expect("job owner has a view")
+            .script;
+        let Some(sql) = script.remaining.pop_front() else {
+            return;
+        };
+        let index = script.tabs.len();
+        if script.selected.saturating_add(1) >= index {
+            script.selected = index;
+        }
+        let command = query::without_comments(&sql)
+            .split(|ch: char| !ch.is_ascii_alphabetic())
+            .next()
+            .filter(|word| !word.is_empty())
+            .unwrap_or("SQL")
+            .to_ascii_uppercase();
+        script.tabs.push(ResultTab {
+            command,
+            result: QueryResult::default(),
+        });
+        self.start_for(owner, Action::Sql(sql), Purpose::Sql(index));
     }
 
     fn finish(&mut self, job: Job, result: Result<Outcome, Failure>, connected: bool) {
@@ -767,6 +865,7 @@ impl App {
         let Some(view) = self.views.get_mut(&job.owner) else {
             return;
         };
+        view.job_result(&job.purpose).running = false;
         let had_transaction = view.transaction;
         view.connected = connected;
         if !connected || matches!(job.purpose, Purpose::Connect) {
@@ -777,11 +876,7 @@ impl App {
             view.autocommit = false;
             view.objects.clear();
             view.more_keys = false;
-            if let Some(receipt) = &mut view.receipt
-                && receipt.state == ReceiptState::Pending
-            {
-                receipt.state = ReceiptState::Unknown;
-            }
+            view.settle_receipts(ReceiptState::Unknown);
             if let Some(preview) = &mut view.preview {
                 preview.next = None;
             }
@@ -791,8 +886,18 @@ impl App {
                 if had_transaction && !connected {
                     error.summary.push_str(" · 事务会话已丢失");
                 }
-                view.status.clone_from(&error.summary);
-                view.error = Some(error);
+                if matches!(job.purpose, Purpose::Sql(_)) {
+                    let skipped = view.script.remaining.len();
+                    view.script.remaining.clear();
+                    if active && skipped > 0 {
+                        self.notice = format!("脚本已停止，剩余 {skipped} 条语句未执行");
+                    }
+                } else if active && !view.script.tabs.is_empty() {
+                    self.notice.clone_from(&error.summary);
+                }
+                let result = view.job_result(&job.purpose);
+                result.status.clone_from(&error.summary);
+                result.error = Some(error);
                 if matches!(job.purpose, Purpose::Preview)
                     && let Some(preview) = &mut view.preview
                 {
@@ -837,6 +942,27 @@ impl App {
                 if let Some(state) = outcome.autocommit {
                     view.autocommit = state;
                 }
+                match job.purpose {
+                    Purpose::Transaction(
+                        TransactionAction::Commit | TransactionAction::CommitAndEnable,
+                    ) => {
+                        view.settle_receipts(ReceiptState::Committed);
+                    }
+                    Purpose::Transaction(TransactionAction::Rollback) => {
+                        view.settle_receipts(ReceiptState::RolledBack);
+                    }
+                    Purpose::Sql(index)
+                        if had_transaction && outcome.transaction == Some(false) =>
+                    {
+                        let state = if view.script.tabs[index].command == "ROLLBACK" {
+                            ReceiptState::RolledBack
+                        } else {
+                            ReceiptState::Committed
+                        };
+                        view.settle_receipts(state);
+                    }
+                    _ => {}
+                }
                 if let Some(affected) = outcome.affected_rows {
                     let state = if view.transaction {
                         ReceiptState::Pending
@@ -845,24 +971,7 @@ impl App {
                     } else {
                         ReceiptState::Complete
                     };
-                    view.receipt = Some(Receipt { affected, state });
-                } else if let Purpose::Transaction(action) = job.purpose
-                    && let Some(receipt) = &mut view.receipt
-                    && receipt.state == ReceiptState::Pending
-                {
-                    match action {
-                        TransactionAction::Commit | TransactionAction::CommitAndEnable => {
-                            receipt.state = ReceiptState::Committed
-                        }
-                        TransactionAction::Rollback => receipt.state = ReceiptState::RolledBack,
-                        TransactionAction::SetAutocommit(_) => {}
-                    }
-                }
-                if matches!(
-                    job.purpose,
-                    Purpose::Query | Purpose::Preview | Purpose::Scan
-                ) {
-                    view.truncated = outcome.truncated;
+                    view.job_result(&job.purpose).receipt = Some(Receipt { affected, state });
                 }
                 if matches!(job.purpose, Purpose::Preview)
                     && let Some(preview) = &mut view.preview
@@ -872,14 +981,17 @@ impl App {
                 if matches!(job.purpose, Purpose::Query | Purpose::Scan) {
                     view.more_keys = outcome.more_keys;
                 }
+                let result = view.job_result(&job.purpose);
                 if !outcome.message.is_empty() {
-                    view.status = outcome.message;
+                    result.status = outcome.message;
                 }
                 if matches!(
                     job.purpose,
-                    Purpose::Query | Purpose::Preview | Purpose::Scan
+                    Purpose::Sql(_) | Purpose::Query | Purpose::Preview | Purpose::Scan
                 ) {
-                    view.status
+                    result.truncated = outcome.truncated;
+                    result
+                        .status
                         .push_str(&format!(" · {} ms", job.started.elapsed().as_millis()));
                 }
                 if active {
@@ -906,7 +1018,7 @@ impl App {
                                 menu.values.sort();
                                 menu.values.dedup();
                                 menu.values.truncate(8);
-                                view.status = if menu.values.is_empty() {
+                                view.result.status = if menu.values.is_empty() {
                                     "没有匹配的补全"
                                 } else {
                                     "↑↓ 选择 · Tab/Enter 插入"
@@ -923,7 +1035,7 @@ impl App {
                         }
                         Purpose::Disconnect if had_transaction => {
                             if let Some(view) = self.view_mut() {
-                                view.status.push_str(" · 事务会话已丢失");
+                                view.result.status.push_str(" · 事务会话已丢失");
                             }
                         }
                         _ => {}
@@ -982,7 +1094,7 @@ impl App {
         }
     }
 
-    fn run(&mut self) {
+    fn run(&mut self, current_statement: bool) {
         if self.busy() {
             return;
         }
@@ -990,6 +1102,7 @@ impl App {
             self.notice = "请先新建连接（F2）".into();
             return;
         };
+        let owner = self.active.clone().unwrap();
         let view = self.view_mut().unwrap();
         if !view.connected {
             self.notice = "请先连接（F4）".into();
@@ -997,28 +1110,44 @@ impl App {
         }
         let lines = view.editor.lines();
         let (row, col) = view.editor.cursor();
-        let text = if let Some((start, end)) = view.editor.selection_range() {
-            let input = lines.join("\n");
+        let input = lines.join("\n");
+        let selection = view.editor.selection_range().map(|(start, end)| {
             let (a, b) = (byte_offset(lines, start), byte_offset(lines, end));
-            input[a.min(b)..a.max(b)].trim().to_owned()
-        } else if driver == Driver::Mysql {
-            query::statement(&lines.join("\n"), byte_offset(lines, (row, col))).to_owned()
+            input[a.min(b)..a.max(b)].trim()
+        });
+        let in_mysql = driver == Driver::Mysql;
+        let text = if in_mysql && current_statement {
+            query::statement(&input, byte_offset(lines, (row, col)))
         } else {
-            lines[row].trim().to_owned()
+            selection.unwrap_or(if in_mysql { &input } else { lines[row].trim() })
         };
-        if text.is_empty() {
+        let remaining = if in_mysql {
+            query::sql_commands(text)
+                .map(str::to_owned)
+                .collect::<VecDeque<_>>()
+        } else {
+            VecDeque::new()
+        };
+        if (in_mysql && remaining.is_empty()) || text.is_empty() {
             self.notice = "请输入查询或命令".into();
             return;
         }
+        let command = (!in_mysql).then(|| text.to_owned());
         view.preview = None;
         view.more_keys = false;
+        if in_mysql {
+            view.result = QueryResult::default();
+            view.script = ScriptResults {
+                remaining,
+                ..ScriptResults::default()
+            };
+        }
         self.completion = None;
-        let action = if driver == Driver::Mysql {
-            Action::Sql(text)
+        if let Some(command) = command {
+            self.start(Action::Command(command), Purpose::Query);
         } else {
-            Action::Command(text)
-        };
-        self.start(action, Purpose::Query);
+            self.run_next_sql(owner);
+        }
     }
 
     fn complete(&mut self) {
@@ -1218,7 +1347,8 @@ impl App {
         let Some(view) = self.view() else {
             return;
         };
-        let Some(value) = view.grid.rows.get(row).and_then(|row| row.get(col)) else {
+        let grid = &view.shown_result().grid;
+        let Some(value) = grid.rows.get(row).and_then(|row| row.get(col)) else {
             return;
         };
         let raw = value.clone().unwrap_or_else(|| "NULL".into());
@@ -1229,7 +1359,7 @@ impl App {
         } else {
             None
         };
-        let title = format!("{} · 第 {} 行", view.grid.columns[col], row + 1);
+        let title = format!("{} · 第 {} 行", grid.columns[col], row + 1);
         self.modal = Some(Modal::Detail(Detail {
             title,
             raw,
@@ -1303,14 +1433,11 @@ impl App {
                 view.objects.clear();
                 view.expanded.clear();
                 view.preview = None;
-                view.grid = Grid::default();
-                view.receipt = None;
-                view.error = None;
-                view.truncated = false;
-                view.cursor = Cursor::default();
+                view.result = QueryResult::default();
+                view.script = ScriptResults::default();
                 view.database = None;
                 view.more_keys = false;
-                view.status = "配置已保存，按 F4 连接".into();
+                view.result.status = "配置已保存，按 F4 连接".into();
                 self.views.insert(profile.name.clone(), view);
             }
             if let Some(secret) = self.secrets.remove(original) {
@@ -1430,7 +1557,10 @@ impl App {
     }
 
     fn open_error_details(&mut self) {
-        if let Some(error) = self.view().and_then(|view| view.error.as_ref()) {
+        if let Some(error) = self
+            .view()
+            .and_then(|view| view.shown_result().error.as_ref())
+        {
             self.modal = Some(Modal::Detail(Detail {
                 title: "错误详情".into(),
                 raw: error.detail.clone(),
@@ -1610,8 +1740,20 @@ impl App {
 
     fn move_results(&mut self, dy: isize, dx: isize) {
         if let Some(view) = self.view_mut() {
-            view.cursor
-                .move_by(dy, dx, view.grid.rows.len(), view.grid.columns.len());
+            let result = view.shown_result_mut();
+            result
+                .cursor
+                .move_by(dy, dx, result.grid.rows.len(), result.grid.columns.len());
+        }
+    }
+
+    fn select_result(&mut self, index: usize) {
+        if let Some(view) = self.view_mut()
+            && index < view.script.tabs.len()
+        {
+            view.script.selected = index;
+            self.focus = Focus::Results;
+            self.completion = None;
         }
     }
 
@@ -1667,7 +1809,23 @@ impl App {
                 }
                 return;
             }
+            KeyCode::F(5) if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                Some(Click::RunStatement)
+            }
             KeyCode::F(5) => Some(Click::Run),
+            KeyCode::PageUp | KeyCode::PageDown
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.view()
+                    .filter(|view| !view.script.tabs.is_empty())
+                    .map(|view| {
+                        Click::ResultTab(if key.code == KeyCode::PageUp {
+                            view.script.selected.saturating_sub(1)
+                        } else {
+                            view.script.selected.saturating_add(1)
+                        })
+                    })
+            }
             KeyCode::F(6) => Some(Click::Limit),
             KeyCode::F(7) => Some(Click::Timeout),
             KeyCode::F(8) => Some(Click::Structure),
@@ -1725,7 +1883,10 @@ impl App {
                 }
             }
             Focus::Results => {
-                let page = self.view().map_or(1, |view| view.cursor.height.max(1)) as isize;
+                let page = self
+                    .view()
+                    .map_or(1, |view| view.shown_result().cursor.height.max(1))
+                    as isize;
                 match key.code {
                     KeyCode::Up => self.move_results(-1, 0),
                     KeyCode::Down => self.move_results(1, 0),
@@ -1738,14 +1899,16 @@ impl App {
                     }
                     KeyCode::Enter
                         if self.view().is_some_and(|view| {
-                            view.error.is_some() && view.grid.rows.is_empty()
+                            let result = view.shown_result();
+                            result.error.is_some() && result.grid.rows.is_empty()
                         }) =>
                     {
                         self.open_error_details()
                     }
                     KeyCode::Enter => {
                         if let Some(view) = self.view() {
-                            self.open_detail(view.cursor.row, view.cursor.col);
+                            let cursor = &view.shown_result().cursor;
+                            self.open_detail(cursor.row, cursor.col);
                         }
                     }
                     _ => {}
@@ -1952,13 +2115,20 @@ impl App {
                     self.modal = Some(Modal::Manage(0));
                 }
             }
-            Click::Run => self.run(),
+            Click::Run => self.run(false),
+            Click::RunStatement => self.run(true),
+            Click::ResultTab(index) => self.select_result(index),
             Click::Autocommit => self.toggle_autocommit(),
             Click::Commit => self.execute_transaction(TransactionAction::Commit),
             Click::Rollback => self.execute_transaction(TransactionAction::Rollback),
             Click::ErrorDetails => self.open_error_details(),
             Click::Stop => {
                 if let Some(job) = &mut self.job {
+                    if matches!(job.purpose, Purpose::Sql(_))
+                        && let Some(view) = self.views.get_mut(&job.owner)
+                    {
+                        view.script.remaining.clear();
+                    }
                     job.pending.cancel();
                 }
             }
@@ -2018,8 +2188,9 @@ impl App {
             Click::Detail(row, col) => {
                 self.focus = Focus::Results;
                 if let Some(view) = self.view_mut() {
-                    view.cursor.row = row;
-                    view.cursor.col = col;
+                    let cursor = &mut view.shown_result_mut().cursor;
+                    cursor.row = row;
+                    cursor.col = col;
                 }
                 self.open_detail(row, col);
             }

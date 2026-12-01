@@ -59,9 +59,9 @@ pub fn statements(sql: &str) -> Vec<(usize, usize)> {
     let mut boundaries = Vec::new();
     let mut start = 0;
     sql_chars(sql, |index, ch| {
-        if ch == ';' {
+        if matches!(ch, ';' | '；') {
             boundaries.push((start, index));
-            start = index + 1;
+            start = index + ch.len_utf8();
         }
     });
     boundaries.push((start, sql.len()));
@@ -85,14 +85,18 @@ pub fn statement(sql: &str, cursor: usize) -> &str {
 }
 
 pub fn single_sql(sql: &str) -> Result<&str> {
-    let mut commands = statements(sql)
-        .into_iter()
-        .map(|(a, b)| sql[a..b].trim())
-        .filter(|text| !without_comments(text).is_empty());
+    let mut commands = sql_commands(sql);
     let command = commands.next().unwrap_or_default();
     ensure!(!command.is_empty(), "请输入 SQL");
     ensure!(commands.next().is_none(), "一次执行一条 SQL 语句");
     Ok(command)
+}
+
+pub fn sql_commands(sql: &str) -> impl Iterator<Item = &str> {
+    statements(sql)
+        .into_iter()
+        .map(|(a, b)| sql[a..b].trim())
+        .filter(|text| !without_comments(text).is_empty())
 }
 
 pub fn without_comments(mut sql: &str) -> &str {

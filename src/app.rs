@@ -610,11 +610,18 @@ impl App {
     }
 
     pub fn profile(&self) -> Option<&Profile> {
-        let name = self.active.as_ref()?;
+        self.profile_named(self.active.as_deref()?)
+    }
+
+    pub fn profile_named(&self, name: &str) -> Option<&Profile> {
         self.config
             .connections
             .iter()
-            .find(|profile| &profile.name == name)
+            .find(|profile| profile.name == name)
+    }
+
+    pub fn is_connected(&self, name: &str) -> bool {
+        self.views.get(name).is_some_and(|view| view.connected)
     }
 
     pub fn view(&self) -> Option<&View> {

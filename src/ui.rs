@@ -2,7 +2,7 @@ use crate::app::{
     App, Click, Confirmation, Detail, Field, Focus, Form, Modal, ReceiptState, SidebarItem, View,
 };
 use dbstride::{
-    config::Driver,
+    config::{Driver, seed_address},
     db::{Grid, Object, Row, Structure},
     query,
 };
@@ -64,7 +64,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let show_sidebar = app.sidebar && area.width >= 66;
     if show_sidebar {
         let [rail, query] = Layout::horizontal([
-            Constraint::Length((area.width / 4).clamp(20, 30)),
+            Constraint::Length((area.width / 4).clamp(24, 30)),
             Constraint::Min(1),
         ])
         .areas(main);
@@ -152,18 +152,40 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         .min(selected)
         .max(selected.saturating_sub(height.saturating_sub(1)));
     for (index, item) in items.iter().enumerate().skip(app.sidebar_top).take(height) {
-        let (text, active) = match item {
+        let row = line_area(list, (index - app.sidebar_top) as u16);
+        let width = usize::from(row.width);
+        let (line, active) = match item {
             SidebarItem::Profile(name) => {
-                let active = app.active.as_ref() == Some(name);
+                let address = app.profile_named(name).map_or("", |profile| {
+                    profile
+                        .seeds
+                        .first()
+                        .and_then(|node| seed_address(node).ok())
+                        .map_or_else(|| profile.host(), |(host, _)| host)
+                });
+                let address = query::preview(address, width.saturating_sub(6));
+                let name_width = width.saturating_sub(address.width() + 5);
+                let name_label = query::preview(name, name_width);
+                let (symbol, color) = if app.is_connected(name) {
+                    ("●", Color::Green)
+                } else {
+                    ("○", DIM)
+                };
                 (
-                    format!("{} {}", if active { "●" } else { "○" }, name),
-                    active,
+                    Line::from(vec![
+                        Span::styled(symbol, Style::new().fg(color).bg(Color::Black)),
+                        Span::raw(format!(" {name_label} ({address})")),
+                    ]),
+                    app.active.as_ref() == Some(name),
                 )
             }
             SidebarItem::Schema(name) => {
                 let expanded = app.view().is_some_and(|view| view.expanded.contains(name));
                 (
-                    format!("{} {name}", if expanded { "▾" } else { "▸" }),
+                    Line::raw(query::preview(
+                        &format!("{} {name}", if expanded { "▾" } else { "▸" }),
+                        width,
+                    )),
                     false,
                 )
             }
@@ -172,7 +194,10 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                     .view()
                     .and_then(|view| view.preview.as_ref())
                     .is_some_and(|preview| preview.object == *object);
-                (format!("  {}", object.name), active)
+                (
+                    Line::raw(query::preview(&format!("  {}", object.name), width)),
+                    active,
+                )
             }
         };
         let style = if app.focus == Focus::Sidebar && index == selected {
@@ -182,11 +207,7 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         } else {
             Style::default()
         };
-        let row = line_area(list, (index - app.sidebar_top) as u16);
-        frame.render_widget(
-            Line::styled(query::preview(&text, usize::from(row.width)), style),
-            row,
-        );
+        frame.render_widget(line.style(style), row);
         hits.push((row, Click::Sidebar(item.clone())));
     }
     button(
@@ -1359,6 +1380,38 @@ mod editor_tests {
                 Some(symbol)
             })
             .collect()
+    }
+
+    #[test]
+    fn sidebar_shows_host_and_uses_connection_status_for_indicator() {
+        let mut app = test_app();
+        app.config.connections[0].host = "10.1.2.3".into();
+        app.config.connections.push(Profile {
+            name: "redis".into(),
+            driver: Driver::Redis,
+            seeds: vec!["[2001:db8::1]:6379".into()],
+            ..Profile::default()
+        });
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(!app.busy());
+        assert!(screen(&terminal).contains("○ mysql (10.1.2.3)"));
+        let row = app
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Click::Sidebar(SidebarItem::Profile(_))))
+            .unwrap()
+            .0;
+
+        app.view_mut().unwrap().connected = true;
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("● mysql (10.1.2.3)"));
+        assert!(screen(&terminal).contains("○ redis (2001:db8::1)"));
+        assert_eq!(terminal.backend().buffer()[(row.x, row.y)].fg, Color::Green);
+
+        app.view_mut().unwrap().connected = false;
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("○ mysql (10.1.2.3)"));
     }
 
     #[test]

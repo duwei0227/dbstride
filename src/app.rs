@@ -58,6 +58,7 @@ pub enum Click {
     Collapse,
     Quit,
     FormField(usize),
+    FormChoice { row: usize, option: usize },
     Test,
     Save,
     Close,
@@ -202,7 +203,7 @@ impl Field {
     pub fn label(self, driver: Driver) -> &'static str {
         match self {
             Self::Name => "名称",
-            Self::Driver => "数据库",
+            Self::Driver => "数据库类型",
             Self::Cluster => "Redis 模式",
             Self::Host => "主机",
             Self::Port => "端口",
@@ -215,6 +216,15 @@ impl Field {
             Self::ReadOnly => "客户端只读",
             Self::Tls => "TLS",
             Self::Ca => "CA 文件",
+        }
+    }
+
+    pub fn choices(self) -> Option<[&'static str; 2]> {
+        match self {
+            Self::Driver => Some(["MySQL", "Redis"]),
+            Self::Cluster => Some(["单机", "集群"]),
+            Self::Remember | Self::ReadOnly | Self::Tls => Some(["关", "开"]),
+            _ => None,
         }
     }
 }
@@ -230,19 +240,25 @@ pub struct Form {
     pub cluster: bool,
     pub selected: usize,
     pub notice: String,
+    cursor: usize,
+    other_port: String,
+    other_database: String,
 }
 
 impl Form {
     fn new(profile: Option<&Profile>) -> Self {
         let default = Profile::default();
         let original = profile.map(|profile| profile.name.clone());
-        let profile = profile.unwrap_or(&default).clone();
+        let mut profile = profile.unwrap_or(&default).clone();
+        let port = profile
+            .port
+            .take()
+            .map(|port| port.to_string())
+            .unwrap_or_default();
         Self {
             original,
-            port: profile
-                .port
-                .map(|port| port.to_string())
-                .unwrap_or_default(),
+            cursor: profile.name.len(),
+            port,
             seeds: profile.seeds.join(", "),
             ca: profile
                 .ca_file
@@ -255,6 +271,8 @@ impl Form {
             profile,
             selected: 0,
             notice: String::new(),
+            other_port: String::new(),
+            other_database: String::new(),
         }
     }
 
@@ -282,36 +300,79 @@ impl Form {
     }
 
     pub fn value(&self, field: Field) -> String {
-        let yes = |value| if value { "开" } else { "关" };
         match field {
             Field::Name => self.profile.name.clone(),
-            Field::Driver => if self.profile.driver == Driver::Mysql {
-                "MySQL"
-            } else {
-                "Redis"
-            }
-            .into(),
-            Field::Cluster => if self.cluster { "集群" } else { "单机" }.into(),
-            Field::Host if self.profile.host.is_empty() => "（默认 127.0.0.1）".into(),
             Field::Host => self.profile.host.clone(),
-            Field::Port if self.port.is_empty() => format!("（默认 {}）", self.profile.port()),
             Field::Port => self.port.clone(),
-            Field::Seeds if self.seeds.is_empty() => "逗号分隔 host:port".into(),
             Field::Seeds => self.seeds.clone(),
             Field::Database => self.profile.database.clone(),
             Field::Username => self.profile.username.clone(),
-            Field::Password
-                if self.secret.is_empty()
-                    && (self.profile.credential_ref.is_some()
-                        || self.profile.password_env.is_some()) =>
-            {
-                "（留空保留原密码）".into()
-            }
-            Field::Password => "•".repeat(self.secret.chars().count().min(80)),
-            Field::Remember => yes(self.remember).into(),
-            Field::ReadOnly => yes(self.profile.read_only).into(),
-            Field::Tls => yes(self.profile.tls).into(),
+            Field::Password => "•".repeat(self.secret.chars().count()),
             Field::Ca => self.ca.clone(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn placeholder(&self, field: Field) -> String {
+        match field {
+            Field::Host => "默认 127.0.0.1".into(),
+            Field::Port => format!("默认 {}", self.profile.port()),
+            Field::Seeds => "host:port，用逗号分隔".into(),
+            Field::Database if self.profile.driver == Driver::Redis => "默认 0".into(),
+            Field::Password
+                if self.profile.credential_ref.is_some() || self.profile.password_env.is_some() =>
+            {
+                "留空保留原密码".into()
+            }
+            _ => String::new(),
+        }
+    }
+
+    pub fn choice(&self, field: Field) -> usize {
+        usize::from(match field {
+            Field::Driver => self.profile.driver == Driver::Redis,
+            Field::Cluster => self.cluster,
+            Field::Remember => self.remember,
+            Field::ReadOnly => self.profile.read_only,
+            Field::Tls => self.profile.tls,
+            _ => false,
+        })
+    }
+
+    fn choose(&mut self, field: Field, option: usize) {
+        let enabled = option == 1;
+        match field {
+            Field::Driver if option != self.choice(field) => {
+                self.profile.driver = if enabled {
+                    Driver::Redis
+                } else {
+                    Driver::Mysql
+                };
+                std::mem::swap(&mut self.port, &mut self.other_port);
+                std::mem::swap(&mut self.profile.database, &mut self.other_database);
+            }
+            Field::Cluster => self.cluster = enabled,
+            Field::Remember => self.remember = enabled,
+            Field::ReadOnly => self.profile.read_only = enabled,
+            Field::Tls => self.profile.tls = enabled,
+            _ => {}
+        }
+    }
+
+    fn select(&mut self, index: usize) {
+        if let Some(&field) = self.fields().get(index)
+            && self.selected != index
+        {
+            self.selected = index;
+            self.cursor = self.text_field(field).map_or(0, |text| text.len());
+        }
+    }
+
+    pub fn cursor_column(&self, field: Field, value: &str) -> usize {
+        use unicode_width::UnicodeWidthStr;
+        match field {
+            Field::Password => self.secret[..self.cursor].chars().count(),
+            _ => query::safe_text(value.get(..self.cursor).unwrap_or(value), false).width(),
         }
     }
 
@@ -353,65 +414,55 @@ impl Form {
 
     fn input(&mut self, key: KeyEvent) {
         let field = self.fields()[self.selected];
-        if matches!(
-            key.code,
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
-        ) {
-            match field {
-                Field::Driver => {
-                    self.profile.driver = if self.profile.driver == Driver::Mysql {
-                        Driver::Redis
+        if field.choices().is_some() {
+            let option = match key.code {
+                KeyCode::Left | KeyCode::Home => 0,
+                KeyCode::Right | KeyCode::End => 1,
+                KeyCode::Enter | KeyCode::Char(' ') => 1 - self.choice(field),
+                _ => return,
+            };
+            self.choose(field, option);
+            return;
+        }
+        let mut cursor = self.cursor;
+        if let Some(text) = self.text_field(field) {
+            let previous = text[..cursor]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(index, _)| index);
+            let next = cursor + text[cursor..].chars().next().map_or(0, char::len_utf8);
+            match key.code {
+                KeyCode::Left => cursor = previous,
+                KeyCode::Right => cursor = next,
+                KeyCode::Home => cursor = 0,
+                KeyCode::End => cursor = text.len(),
+                KeyCode::Backspace => {
+                    text.replace_range(previous..cursor, "");
+                    cursor = previous;
+                }
+                KeyCode::Delete => text.replace_range(cursor..next, ""),
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if matches!(field, Field::Password) {
+                        use zeroize::Zeroize;
+                        text.zeroize();
                     } else {
-                        Driver::Mysql
-                    };
-                    self.port.clear();
-                    self.profile.database.clear();
-                    return;
+                        text.clear();
+                    }
+                    cursor = 0;
                 }
-                Field::Cluster => {
-                    self.cluster = !self.cluster;
-                    return;
-                }
-                Field::Remember => {
-                    self.remember = !self.remember;
-                    return;
-                }
-                Field::ReadOnly => {
-                    self.profile.read_only = !self.profile.read_only;
-                    return;
-                }
-                Field::Tls => {
-                    self.profile.tls = !self.profile.tls;
-                    return;
+                KeyCode::Char(ch)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !ch.is_control() =>
+                {
+                    text.insert(cursor, ch);
+                    cursor += ch.len_utf8();
                 }
                 _ => {}
             }
         }
-        let Some(text) = self.text_field(field) else {
-            return;
-        };
-        match key.code {
-            KeyCode::Backspace | KeyCode::Delete => {
-                text.pop();
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if matches!(field, Field::Password) {
-                    use zeroize::Zeroize;
-                    text.zeroize();
-                } else {
-                    text.clear();
-                }
-            }
-            KeyCode::Char(ch)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && !ch.is_control() =>
-            {
-                text.push(ch)
-            }
-            _ => {}
-        }
+        self.cursor = cursor;
     }
     fn text_field(&mut self, field: Field) -> Option<&mut String> {
         Some(match field {
@@ -429,9 +480,12 @@ impl Form {
 
     fn paste(&mut self, text: String) {
         let field = self.fields()[self.selected];
-        let text = Password::new(text);
+        let mut text = Password::new(text);
+        text.retain(|ch| !ch.is_control());
+        let cursor = self.cursor;
         if let Some(value) = self.text_field(field) {
-            value.extend(text.chars().filter(|ch| !ch.is_control()));
+            value.insert_str(cursor, &text);
+            self.cursor += text.len();
         }
     }
 }
@@ -1371,10 +1425,11 @@ impl App {
                                     *scroll = scroll.saturating_add_signed(dy as i16)
                                 }
                                 Modal::Form(form) => {
-                                    form.selected = form
-                                        .selected
-                                        .saturating_add_signed(dy)
-                                        .min(form.fields().len() - 1)
+                                    form.select(
+                                        form.selected
+                                            .saturating_add_signed(dy)
+                                            .min(form.fields().len() - 1),
+                                    );
                                 }
                                 _ => {}
                             }
@@ -1581,16 +1636,20 @@ impl App {
             Modal::Form(mut form) => {
                 match key.code {
                     KeyCode::F(5) => self.test_form(&mut form),
+                    KeyCode::Enter if form.fields()[form.selected].choices().is_some() => {
+                        form.input(key)
+                    }
                     KeyCode::F(2) | KeyCode::Enter => match self.save_form(&mut form) {
                         Ok(()) => return,
                         Err(error) => form.notice = format!("{error:#}"),
                     },
                     KeyCode::Tab | KeyCode::Down => {
-                        form.selected = (form.selected + 1) % form.fields().len()
+                        form.select((form.selected + 1) % form.fields().len());
                     }
                     KeyCode::BackTab | KeyCode::Up => {
-                        form.selected =
-                            (form.selected + form.fields().len() - 1) % form.fields().len()
+                        form.select(
+                            (form.selected + form.fields().len() - 1) % form.fields().len(),
+                        );
                     }
                     _ => form.input(key),
                 }
@@ -1689,7 +1748,15 @@ impl App {
                 Click::Test => self.modal_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)),
                 Click::FormField(index) => {
                     if let Some(Modal::Form(form)) = &mut self.modal {
-                        form.selected = index;
+                        form.select(index);
+                    }
+                }
+                Click::FormChoice { row, option } => {
+                    if let Some(Modal::Form(form)) = &mut self.modal
+                        && let Some(field) = form.fields().get(row).copied()
+                    {
+                        form.select(row);
+                        form.choose(field, option);
                     }
                 }
                 Click::ManageItem(index) => {
@@ -1833,5 +1900,127 @@ fn scroll_delta(key: KeyCode) -> i16 {
         KeyCode::Home => i16::MIN,
         KeyCode::End => i16::MAX,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::*;
+
+    #[test]
+    fn enter_on_database_choice_switches_driver_without_saving() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("connections.toml");
+        let mut app = App::new(Config::default(), path.clone(), None).unwrap();
+        let mut form = Form::new(None);
+        form.profile.name = "local".into();
+        form.selected = 1;
+        app.modal = Some(Modal::Form(Box::new(form)));
+        app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(&app.modal, Some(Modal::Form(form)) if form.profile.driver == Driver::Redis)
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn form_renders_inputs_and_clicking_redis_exposes_cluster_options() {
+        use crossterm::event::MouseEvent;
+        use ratatui::{Terminal, backend::TestBackend};
+        use unicode_width::UnicodeWidthStr;
+
+        let screen = |terminal: &Terminal<TestBackend>| -> String {
+            let mut padding = 0;
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .filter_map(|cell| {
+                    if padding > 0 {
+                        padding -= 1;
+                        return None;
+                    }
+                    let symbol = cell.symbol();
+                    padding = symbol.width().saturating_sub(1);
+                    Some(symbol)
+                })
+                .collect()
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("connections.toml");
+        let mut app = App::new(Config::default(), path.clone(), None).unwrap();
+        app.click(Click::New);
+        let mut terminal = Terminal::new(TestBackend::new(70, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let mysql = screen(&terminal);
+        assert!(mysql.contains("[MySQL]  [Redis]"));
+        assert!(mysql.contains("[默认 3306"));
+        assert!(mysql.contains(&format!("[{}]", " ".repeat(46))));
+
+        let (rect, _) = app
+            .hits
+            .iter()
+            .find(|(_, click)| matches!(click, Click::FormChoice { row: 1, option: 1 }))
+            .unwrap();
+        app.on_event(Input::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let redis = screen(&terminal);
+        assert!(redis.contains("[单机]  [集群]"));
+        assert!(redis.contains("[默认 6379"));
+        assert!(!path.exists());
+
+        app.click(Click::FormChoice { row: 2, option: 1 });
+        app.click(Click::FormField(3));
+        app.on_event(Input::Paste("127.0.0.1:7001, 127.0.0.1:7002".into()));
+        app.click(Click::FormField(0));
+        app.on_event(Input::Paste("redis-local".into()));
+        app.click(Click::Save);
+        let result = config::load(&path).unwrap();
+        assert_eq!(result.connections[0].driver, Driver::Redis);
+        assert_eq!(
+            result.connections[0].seeds,
+            ["127.0.0.1:7001", "127.0.0.1:7002"]
+        );
+    }
+
+    #[test]
+    fn switching_driver_preserves_its_database_and_port_draft() {
+        let mut form = Form::new(Some(&Profile {
+            database: "app".into(),
+            port: Some(3307),
+            ..Profile::default()
+        }));
+        form.select(1);
+        form.input(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(form.profile.driver, Driver::Redis);
+        assert_eq!(form.profile.port(), 6379);
+        assert!(form.port.is_empty());
+        form.profile.database = "3".into();
+        form.port = "6380".into();
+        form.input(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!((&*form.profile.database, &*form.port), ("app", "3307"));
+        form.input(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!((&*form.profile.database, &*form.port), ("3", "6380"));
+    }
+
+    #[test]
+    fn text_fields_edit_at_unicode_cursor_boundaries() {
+        let mut form = Form::new(None);
+        form.paste("甲乙".into());
+        form.input(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        form.input(KeyEvent::new(KeyCode::Char('中'), KeyModifiers::NONE));
+        form.input(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(form.profile.name, "甲中");
+        assert_eq!(form.cursor_column(Field::Name, &form.profile.name), 4);
     }
 }

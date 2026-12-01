@@ -1,4 +1,4 @@
-use crate::app::{App, Click, Confirmation, Detail, Focus, Form, Modal, SidebarItem, View};
+use crate::app::{App, Click, Confirmation, Detail, Field, Focus, Form, Modal, SidebarItem, View};
 use dbstride::{
     config::Driver,
     db::{Grid, Object, Row, Structure},
@@ -668,7 +668,7 @@ fn draw_form(frame: &mut Frame, form: &Form, busy: bool, hits: &mut Hits) {
     let area = dialog(
         frame,
         72,
-        fields.len() as u16 + 6,
+        fields.len() as u16 + 7,
         if form.original.is_some() {
             "编辑连接"
         } else {
@@ -676,12 +676,26 @@ fn draw_form(frame: &mut Frame, form: &Form, busy: bool, hits: &mut Hits) {
         },
         hits,
     );
-    let [list, notice, controls] = Layout::vertical([
+    let [header, list, notice, controls] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Min(1),
         Constraint::Length(2),
         Constraint::Length(1),
     ])
     .areas(area);
+    let label_width = (area.width / 2).min(16);
+    let headings = Style::default().fg(DIM);
+    frame.render_widget(
+        Line::styled(" 字段", headings),
+        Rect {
+            width: label_width,
+            ..header
+        },
+    );
+    frame.render_widget(
+        Line::styled("输入 / 选项", headings),
+        right_of(header, label_width),
+    );
     let top = form
         .selected
         .saturating_sub(usize::from(list.height).saturating_sub(1));
@@ -692,21 +706,54 @@ fn draw_form(frame: &mut Frame, form: &Form, busy: bool, hits: &mut Hits) {
         .take(usize::from(list.height))
     {
         let row = line_area(list, (index - top) as u16);
-        let style = if index == form.selected {
-            SELECTED
+        let focused = index == form.selected;
+        let label_style = if focused {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
         } else {
             Style::default()
         };
-        let value = form.value(field);
-        let label = format!("{}  {}", field.label(form.profile.driver), value);
+        let label = format!(" {} ", field.label(form.profile.driver));
         frame.render_widget(
-            Line::styled(query::preview(&label, usize::from(row.width)), style),
-            row,
+            Line::styled(
+                query::preview(&label, usize::from(label_width)),
+                label_style,
+            ),
+            Rect {
+                width: label_width,
+                ..row
+            },
         );
         hits.push((row, Click::FormField(index)));
+        let value_area = right_of(row, label_width);
+        if let Some(options) = field.choices() {
+            let mut remaining = value_area;
+            for (option, label) in options.into_iter().enumerate() {
+                let active = form.choice(field) == option;
+                let label = format!("[{label}]");
+                let choice = Rect {
+                    width: remaining.width.min(label.width() as u16),
+                    ..remaining
+                };
+                if choice.is_empty() {
+                    break;
+                }
+                let style = if active && focused {
+                    SELECTED
+                } else if active {
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(DIM)
+                };
+                frame.render_widget(Line::styled(label, style), choice);
+                hits.push((choice, Click::FormChoice { row: index, option }));
+                remaining = right_of(remaining, choice.width + 2);
+            }
+        } else {
+            draw_form_input(frame, form, field, value_area, focused);
+        }
     }
     let message = if form.notice.is_empty() {
-        "Tab/↑↓ 选字段 · ←/→ 切换选项 · Ctrl+U 清空"
+        "Tab/↑↓ 选字段 · ←/→ 或空格切换选项 · F2 保存"
     } else {
         &form.notice
     };
@@ -726,6 +773,38 @@ fn draw_form(frame: &mut Frame, form: &Form, busy: bool, hits: &mut Hits) {
         Click::Test,
         hits,
     );
+}
+
+fn draw_form_input(frame: &mut Frame, form: &Form, field: Field, area: Rect, focused: bool) {
+    if area.width < 3 || area.is_empty() {
+        return;
+    }
+    let border = Style::default().fg(if focused { ACCENT } else { DIM });
+    frame.render_widget(Line::styled("[", border), Rect { width: 1, ..area });
+    frame.render_widget(
+        Line::styled("]", border),
+        Rect::new(area.right() - 1, area.y, 1, 1),
+    );
+    let inside = Rect::new(area.x + 1, area.y, area.width - 2, 1);
+    let value = form.value(field);
+    let column = if focused {
+        form.cursor_column(field, &value)
+    } else {
+        0
+    };
+    let offset = column.saturating_sub(usize::from(inside.width - 1));
+    let (text, style) = if value.is_empty() {
+        (form.placeholder(field), Style::default().fg(DIM))
+    } else {
+        (query::safe_text(&value, false), Style::default())
+    };
+    frame.render_widget(
+        Paragraph::new(text).style(style).scroll((0, offset as u16)),
+        inside,
+    );
+    if focused {
+        frame.set_cursor_position((inside.x + (column - offset) as u16, inside.y));
+    }
 }
 
 fn draw_structure(

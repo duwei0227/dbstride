@@ -13,7 +13,7 @@ cargo run --locked -- --config ./connections.toml --connection local-mysql
 
 也可用 `cargo install --locked --path .` 安装命令。使用 `dbstride --help` 查看 CLI 参数。
 
-按 `F2` 新建连接，`F5` 测试，`F2` 或 `Enter` 保存。保存后按 `F4` 连接。编辑连接使用 `F3`，断开、重连、清除凭据和删除连接在 `F12` 菜单中。
+按 `F2` 新建连接。点击「MySQL」或「Redis」可切换数据库类型，也可按 `Tab` 聚焦选项，再用方向键、空格或 `Enter` 切换。按 `F5` 测试，`F2` 保存，保存后按 `F4` 连接。编辑连接使用 `F3`，断开、重连、清除凭据和删除连接在 `F12` 菜单中。
 
 ## 连接配置
 

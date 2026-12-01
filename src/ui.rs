@@ -9,12 +9,15 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, Paragraph, Row as TableRow, Table, Wrap},
+    widgets::{
+        Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row as TableRow, Table, Wrap,
+    },
 };
 use unicode_width::UnicodeWidthStr;
 
 const ACCENT: Color = Color::Cyan;
 const DIM: Color = Color::Gray;
+const INPUT_BACKGROUND: Color = Color::Indexed(236);
 const SELECTED: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
 type Hits = Vec<(Rect, Click)>;
 
@@ -227,11 +230,11 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
 }
 
 fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
-    let [editor, results] = Layout::vertical([
-        Constraint::Length((area.height / 3).clamp(5, 12)),
-        Constraint::Min(4),
-    ])
-    .areas(area);
+    let editor_height = (area.height / 3)
+        .clamp(7, 12)
+        .min(area.height.saturating_sub(4));
+    let [editor, results] =
+        Layout::vertical([Constraint::Length(editor_height), Constraint::Min(3)]).areas(area);
     let focus = app.focus;
     let connected = app.view().is_some_and(|view| view.connected);
     let busy = app.busy();
@@ -263,8 +266,17 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             } else {
                 ""
             };
+            let autocommit = if view.connected && profile.driver == Driver::Mysql {
+                if view.autocommit {
+                    " · 自动提交：开"
+                } else {
+                    " · 自动提交：关"
+                }
+            } else {
+                ""
+            };
             format!(
-                "{} / {context}{mode}{}",
+                "{} / {context}{mode}{autocommit}{}",
                 profile.name,
                 if view.transaction {
                     " · 事务中"
@@ -275,7 +287,7 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         }
         _ => "未选择连接".into(),
     };
-    let border = panel(title, focus == Focus::Editor);
+    let border = panel(title, false);
     let inside = border.inner(editor);
     frame.render_widget(border, editor);
     let [heading, input, controls] = Layout::vertical([
@@ -293,6 +305,19 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         Click::Stop,
         hits,
     );
+    let left = if driver == Some(Driver::Mysql) {
+        button_right(
+            frame,
+            left,
+            "事务",
+            app.transaction_available(),
+            false,
+            Click::Transaction,
+            hits,
+        )
+    } else {
+        left
+    };
     let left = button_right(
         frame,
         left,
@@ -344,14 +369,40 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             hits,
         );
     }
+    let input_style = Style::default().fg(Color::White).bg(INPUT_BACKGROUND);
+    let input_box = Block::default()
+        .borders(if input.height >= 3 {
+            Borders::ALL
+        } else {
+            Borders::LEFT | Borders::RIGHT
+        })
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if focus == Focus::Editor { ACCENT } else { DIM }))
+        .style(input_style)
+        .padding(Padding::horizontal(1));
+    let text_area = input_box.inner(input);
+    frame.render_widget(input_box, input);
     if let Some(view) = app.view_mut() {
+        view.editor.set_style(input_style);
+        view.editor.set_placeholder_style(Style::default().fg(DIM));
+        view.editor
+            .set_placeholder_text(if driver == Some(Driver::Redis) {
+                "输入 Redis 命令…"
+            } else {
+                "输入 SQL…"
+            });
         view.editor.set_cursor_style(if focus == Focus::Editor {
             Style::default().add_modifier(Modifier::REVERSED)
         } else {
             Style::default()
         });
-        frame.render_widget(&view.editor, input);
+        frame.render_widget(&view.editor, text_area);
         hits.push((input, Click::Editor));
+    } else {
+        frame.render_widget(
+            Line::styled("请先选择连接", Style::default().fg(DIM)),
+            text_area,
+        );
     }
     let default_status = if app.active.is_some() {
         "F4 连接"
@@ -369,8 +420,9 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
     if let Some(completion) = &app.completion {
         let box_height =
             (completion.values.len().max(1) as u16 + 2).min(area.height.saturating_sub(1));
-        let x = input.x + (completion.position.1 as u16).min(input.width.saturating_sub(18));
-        let y = (input.y + completion.position.0 as u16 + 1)
+        let x =
+            text_area.x + (completion.position.1 as u16).min(text_area.width.saturating_sub(18));
+        let y = (text_area.y + completion.position.0 as u16 + 1)
             .min(area.bottom().saturating_sub(box_height));
         let popup = Rect::new(x, y, 40.min(area.right().saturating_sub(x)), box_height);
         frame.render_widget(Clear, popup);
@@ -632,6 +684,20 @@ fn render_modal(frame: &mut Frame, app: &App, modal: &mut Modal, hits: &mut Hits
                 );
             }
         }
+        Modal::Transaction(selected) => {
+            let area = dialog(frame, 46, 8, "MySQL 事务", hits);
+            for (index, label) in app.transaction_items().into_iter().enumerate() {
+                button(
+                    frame,
+                    line_area(area, index as u16 + 1),
+                    label,
+                    true,
+                    index == *selected,
+                    Click::TransactionItem(index),
+                    hits,
+                );
+            }
+        }
         Modal::Confirm(target) => {
             let title = match target {
                 Confirmation::Remove => "删除连接及其凭据？",
@@ -657,7 +723,7 @@ fn render_modal(frame: &mut Frame, app: &App, modal: &mut Modal, hits: &mut Hits
         Modal::Help => {
             let area = dialog(frame, 72, 18, "快捷键", hits);
             frame.render_widget(Paragraph::new(
-                "Tab / Shift+Tab 切换区域\nF2 新建 · F3 编辑 · F4 连接 · F12 连接管理\nF5 执行当前语句/选区 · Esc 停止等待\nCtrl+Space 补全 · ↑↓ 选择 · Enter/Tab 插入\nF6 切换行数上限 · F7 切换超时\nF8 表结构 · F9 下一页 · Shift+F9 上一页\nF11 刷新 MySQL 对象 · Ctrl+L 浏览 Redis 键\n方向键移动 · PgUp/PgDn 翻屏 · Enter 单元格详情\nCtrl+B 切换侧栏 · F10 退出")
+                "Tab / Shift+Tab 切换区域\nF2 新建 · F3 编辑 · F4 连接 · F12 连接管理\nF5 执行当前语句/选区 · Esc 停止等待\nCtrl+T MySQL 事务\nCtrl+Space 补全 · ↑↓ 选择 · Enter/Tab 插入\nF6 切换行数上限 · F7 切换超时\nF8 表结构 · F9 下一页 · Shift+F9 上一页\nF11 刷新 MySQL 对象 · Ctrl+L 浏览 Redis 键\n方向键移动 · PgUp/PgDn 翻屏 · Enter 单元格详情\nCtrl+B 切换侧栏 · F10 退出")
                 .wrap(Wrap { trim: false }), area);
         }
     }
@@ -822,7 +888,7 @@ fn draw_structure(
     );
     let area = dialog(frame, 100, 26, &title, hits);
     let [fields, indexes, hints] = Layout::vertical([
-        Constraint::Min(3),
+        Constraint::Min(4),
         Constraint::Length(if data.indexes.is_empty() {
             0
         } else {
@@ -1098,5 +1164,102 @@ fn button_right(
     Rect {
         width: area.width.saturating_sub(width + 1),
         ..area
+    }
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+    use dbstride::config::{Config, Profile};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn mysql_transaction_menu_is_next_to_execute_and_opens_with_ctrl_t() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let config = Config {
+            connections: vec![Profile {
+                name: "mysql".into(),
+                ..Profile::default()
+            }],
+        };
+        let mut app = App::new(config, "connections.toml".into(), None).unwrap();
+        app.view_mut().unwrap().connected = true;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let run = app
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Click::Run))
+            .unwrap()
+            .0;
+        let transaction = app
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Click::Transaction))
+            .unwrap()
+            .0;
+        assert_eq!(run.y, transaction.y);
+        assert_eq!(run.right() + 1, transaction.x);
+
+        app.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('t'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(matches!(app.modal, Some(Modal::Transaction(0))));
+        assert_eq!(app.transaction_items(), ["提交", "回滚", "开启自动提交"]);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(
+            app.hits
+                .iter()
+                .filter(|(_, action)| matches!(action, Click::TransactionItem(_)))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn editor_has_a_separate_clickable_input_surface() {
+        let config = Config {
+            connections: vec![Profile {
+                name: "test".into(),
+                ..Profile::default()
+            }],
+        };
+        let mut app = App::new(config, "connections.toml".into(), None).unwrap();
+        app.focus = Focus::Editor;
+        app.view_mut().unwrap().editor.insert_str("SHOW DATABASES;");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let (input, _) = app
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Click::Editor))
+            .unwrap();
+        let screen = terminal.backend().buffer();
+        assert_eq!(screen[(input.x, input.y)].symbol(), "╭");
+        assert_eq!(screen[(input.x, input.y)].fg, ACCENT);
+        assert_eq!(screen[(input.x + 2, input.y + 1)].symbol(), "S");
+        assert_eq!(screen[(input.x + 2, input.y + 1)].bg, Color::Indexed(236));
+
+        let input = *input;
+        app.focus = Focus::Results;
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let screen = terminal.backend().buffer();
+        assert_eq!(screen[(input.x, input.y)].fg, DIM);
+        assert_eq!(screen[(input.x + 2, input.y + 1)].symbol(), "S");
+
+        let mut compact = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        app.focus = Focus::Editor;
+        compact.draw(|frame| draw(frame, &mut app)).unwrap();
+        let (input, _) = app
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Click::Editor))
+            .unwrap();
+        assert_eq!(
+            compact.backend().buffer()[(input.x + 2, input.y)].symbol(),
+            "S"
+        );
     }
 }

@@ -4,7 +4,8 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use mysql_async::{
-    Conn, OptsBuilder, Row as MysqlRow, SslOpts, Value as MysqlValue, prelude::Queryable,
+    Conn, OptsBuilder, Row as MysqlRow, SslOpts, Value as MysqlValue, consts::StatusFlags,
+    prelude::Queryable,
 };
 use redis::{
     ConnectionAddr, ConnectionInfo, RedisConnectionInfo, Value as RedisValue,
@@ -58,6 +59,13 @@ pub enum Action {
     Scan(Option<String>),
     CompleteKeys(String),
     CompleteColumns(Object),
+    Transaction(TransactionAction),
+}
+
+pub enum TransactionAction {
+    Commit,
+    Rollback,
+    SetAutocommit(bool),
 }
 
 pub enum Update {
@@ -79,6 +87,7 @@ pub struct Outcome {
     pub suggestions: Vec<String>,
     pub database: Option<String>,
     pub transaction: Option<bool>,
+    pub autocommit: Option<bool>,
 }
 
 pub struct Event {
@@ -195,7 +204,7 @@ impl Worker {
                     action => session.as_mut().context("请先连接")?.execute(&profile, action, limit, &output).await,
                 }
             };
-            let result = tokio::select! {
+            let mut result = tokio::select! {
                 result = tokio::time::timeout(Duration::from_secs(timeout), future) => {
                     match result {
                         Ok(result) => {
@@ -207,6 +216,12 @@ impl Worker {
                 }
                 _ = &mut cancelled => { session = None; Err("客户端已停止等待。会话已断开，执行结果可能未知".into()) }
             };
+            if let (Ok(outcome), Some(Session::Mysql(conn))) = (&mut result, &session)
+                && let Some(flags) = mysql_status(conn)
+            {
+                outcome.transaction = Some(flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS));
+                outcome.autocommit = Some(flags.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT));
+            }
             let connected = session.is_some();
             *saved = session;
             output.send(Update::Finished { result, connected });
@@ -257,6 +272,7 @@ impl Session {
                         .query_drop("SET SESSION TRANSACTION READ ONLY")
                         .await?;
                 }
+                connection.query_drop("SET SESSION autocommit = 0").await?;
                 Ok(Self::Mysql(Box::new(connection)))
             }
             Driver::Redis => Ok(Self::Redis(RedisSession::connect(profile, password).await?)),
@@ -275,6 +291,9 @@ impl Session {
             (Self::Mysql(conn), Action::Structure(object)) => mysql_structure(conn, &object).await,
             (Self::Mysql(conn), Action::Preview(object, after)) => {
                 mysql_preview(conn, &object, after.as_deref(), limit, output).await
+            }
+            (Self::Mysql(conn), Action::Transaction(action)) => {
+                mysql_transaction(conn, action).await
             }
             (Self::Mysql(conn), Action::Sql(sql)) => {
                 let sql = query::single_sql(&sql)?;
@@ -296,11 +315,6 @@ impl Session {
                 } else {
                     mysql_query(conn, sql, (), limit, output).await?
                 };
-                outcome.transaction = conn.last_ok_packet().map(|packet| {
-                    packet
-                        .status_flags()
-                        .contains(mysql_async::consts::StatusFlags::SERVER_STATUS_IN_TRANS)
-                });
                 if head == "USE" {
                     outcome.database = conn.query_first("SELECT DATABASE()").await?;
                 }
@@ -323,6 +337,33 @@ impl Session {
             _ => bail!("此连接不支持该操作"),
         }
     }
+}
+
+fn mysql_status(conn: &Conn) -> Option<StatusFlags> {
+    conn.last_ok_packet().map(|packet| packet.status_flags())
+}
+
+async fn mysql_transaction(conn: &mut Conn, action: TransactionAction) -> Result<Outcome> {
+    let (sql, message) = match action {
+        TransactionAction::Commit => ("COMMIT AND NO CHAIN NO RELEASE", "事务已提交"),
+        TransactionAction::Rollback => ("ROLLBACK AND NO CHAIN NO RELEASE", "事务已回滚"),
+        TransactionAction::SetAutocommit(false) => ("SET SESSION autocommit = 0", "自动提交已关闭"),
+        TransactionAction::SetAutocommit(true) => {
+            // Refresh the server flags without starting a table transaction.
+            conn.query_drop("DO 0").await?;
+            let status = mysql_status(conn).context("无法确认当前事务状态")?;
+            ensure!(
+                !status.contains(StatusFlags::SERVER_STATUS_IN_TRANS),
+                "请先提交或回滚当前事务，再开启自动提交"
+            );
+            ("SET SESSION autocommit = 1", "自动提交已开启")
+        }
+    };
+    conn.query_drop(sql).await?;
+    Ok(Outcome {
+        message: message.into(),
+        ..Outcome::default()
+    })
 }
 
 async fn mysql_objects(conn: &mut Conn) -> Result<Outcome> {

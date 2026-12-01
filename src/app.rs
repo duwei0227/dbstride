@@ -3,7 +3,7 @@ use crossterm::event::{
 };
 use dbstride::{
     config::{self, Config, Driver, Password, Profile},
-    db::{Action, Grid, Object, Outcome, Pending, Structure, Update, Worker},
+    db::{Action, Grid, Object, Outcome, Pending, Structure, TransactionAction, Update, Worker},
     query,
 };
 use ratatui::layout::Rect;
@@ -46,6 +46,8 @@ pub enum Click {
     Edit,
     Manage,
     Run,
+    Transaction,
+    TransactionItem(usize),
     Stop,
     Complete,
     Limit,
@@ -119,6 +121,7 @@ pub struct View {
     pub expanded: HashSet<String>,
     pub connected: bool,
     pub transaction: bool,
+    pub autocommit: bool,
     pub database: Option<String>,
     pub limit: usize,
     pub timeout: u64,
@@ -142,6 +145,7 @@ impl Default for View {
             expanded: HashSet::new(),
             connected: false,
             transaction: false,
+            autocommit: false,
             database: None,
             limit: 20,
             timeout: 5,
@@ -171,6 +175,7 @@ pub enum Modal {
     },
     Detail(Detail),
     Manage(usize),
+    Transaction(usize),
     Confirm(Confirmation),
     Filter(String),
     Help,
@@ -504,6 +509,7 @@ enum Purpose {
     Disconnect,
     Objects,
     Query,
+    Transaction,
     Preview,
     Structure(Object),
     Scan,
@@ -730,6 +736,7 @@ impl App {
         }
         if !connected {
             view.transaction = false;
+            view.autocommit = false;
             view.objects.clear();
             view.more_keys = false;
             if let Some(preview) = &mut view.preview {
@@ -783,6 +790,9 @@ impl App {
                 }
                 if let Some(state) = outcome.transaction {
                     view.transaction = state;
+                }
+                if let Some(state) = outcome.autocommit {
+                    view.autocommit = state;
                 }
                 if matches!(job.purpose, Purpose::Preview)
                     && let Some(preview) = &mut view.preview
@@ -1219,6 +1229,7 @@ impl App {
             if let Some(mut view) = self.views.remove(original) {
                 view.connected = false;
                 view.transaction = false;
+                view.autocommit = false;
                 view.objects.clear();
                 view.expanded.clear();
                 view.preview = None;
@@ -1314,6 +1325,40 @@ impl App {
             "清除凭据",
             "删除连接",
         ]
+    }
+
+    pub fn transaction_items(&self) -> [&'static str; 3] {
+        let autocommit = self.view().is_some_and(|view| view.autocommit);
+        [
+            "提交",
+            "回滚",
+            if autocommit {
+                "关闭自动提交"
+            } else {
+                "开启自动提交"
+            },
+        ]
+    }
+
+    pub fn transaction_available(&self) -> bool {
+        !self.busy()
+            && self
+                .profile()
+                .is_some_and(|profile| profile.driver == Driver::Mysql)
+            && self.view().is_some_and(|view| view.connected)
+    }
+
+    fn execute_transaction(&mut self, index: usize) {
+        if !self.transaction_available() {
+            return;
+        }
+        let action = match index {
+            0 => TransactionAction::Commit,
+            1 => TransactionAction::Rollback,
+            2 => TransactionAction::SetAutocommit(!self.view().is_some_and(|view| view.autocommit)),
+            _ => return,
+        };
+        self.start(Action::Transaction(action), Purpose::Transaction);
     }
 
     fn execute_manage(&mut self, selected: usize) {
@@ -1556,6 +1601,9 @@ impl App {
             KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(Click::Filter)
             }
+            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(Click::Transaction)
+            }
             KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(Click::Collapse)
             }
@@ -1704,6 +1752,18 @@ impl App {
                 }
                 self.modal = Some(Modal::Manage(selected));
             }
+            Modal::Transaction(mut selected) => {
+                match key.code {
+                    KeyCode::Enter => {
+                        self.execute_transaction(selected);
+                        return;
+                    }
+                    KeyCode::Up => selected = selected.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % 3,
+                    _ => {}
+                }
+                self.modal = Some(Modal::Transaction(selected));
+            }
             Modal::Confirm(target) => {
                 if key.code == KeyCode::Enter || key.code == KeyCode::Char('y') {
                     if let Err(error) = self.confirm(target) {
@@ -1763,6 +1823,10 @@ impl App {
                     self.modal = None;
                     self.execute_manage(index);
                 }
+                Click::TransactionItem(index) => {
+                    self.modal = None;
+                    self.execute_transaction(index);
+                }
                 Click::Format | Click::Raw => {
                     if let Some(Modal::Detail(detail)) = &mut self.modal {
                         detail.formatted = matches!(action, Click::Format);
@@ -1794,6 +1858,10 @@ impl App {
                 }
             }
             Click::Run => self.run(),
+            Click::Transaction if self.transaction_available() => {
+                self.completion = None;
+                self.modal = Some(Modal::Transaction(0));
+            }
             Click::Stop => {
                 if let Some(job) = &mut self.job {
                     job.pending.cancel();

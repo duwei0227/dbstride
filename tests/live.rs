@@ -1,7 +1,7 @@
 //! Optional tests against disposable local database instances.
 use dbstride::{
     config::{Driver, Password, Profile},
-    db::{Action, Grid, Object, Outcome, Update, Worker},
+    db::{Action, Grid, Object, Outcome, TransactionAction, Update, Worker},
 };
 use std::{env, time::Duration};
 
@@ -66,7 +66,7 @@ fn mysql_live() {
     };
     let password = env::var("DBSTRIDE_TEST_MYSQL_PASSWORD").unwrap();
     let mut worker = Worker::new().unwrap();
-    success(run(
+    let (session, _) = success(run(
         &mut worker,
         &profile,
         Some(&password),
@@ -74,6 +74,7 @@ fn mysql_live() {
         20,
         10,
     ));
+    assert_eq!(session.autocommit, Some(false));
     let table = format!("dbstride_smoke_{}", uuid::Uuid::new_v4().simple());
     let object = Object {
         schema: profile.database.clone(),
@@ -83,6 +84,9 @@ fn mysql_live() {
     let sql = |worker: &mut Worker, sql: &str| {
         run(worker, &profile, None, Action::Sql(sql.into()), 20, 5)
     };
+    let (session, mode) = success(sql(&mut worker, "SELECT @@session.autocommit"));
+    assert_eq!(session.autocommit, Some(false));
+    assert_eq!(mode.rows[0][0].as_deref(), Some("0"));
     success(sql(
         &mut worker,
         &format!(
@@ -93,10 +97,54 @@ fn mysql_live() {
         .map(|id| format!("({id}, '{{\"id\":{id}}}')"))
         .collect::<Vec<_>>()
         .join(",");
-    success(sql(
+    let observer = Profile {
+        name: "smoke-observer".into(),
+        ..profile.clone()
+    };
+    success(run(
+        &mut worker,
+        &observer,
+        Some(&password),
+        Action::Connect,
+        20,
+        5,
+    ));
+    let transact = |worker: &mut Worker, profile: &Profile, action| {
+        run(worker, profile, None, Action::Transaction(action), 20, 5)
+    };
+    assert_eq!(
+        success(transact(
+            &mut worker,
+            &observer,
+            TransactionAction::SetAutocommit(true)
+        ))
+        .0
+        .autocommit,
+        Some(true)
+    );
+    let observe = |worker: &mut Worker, predicate: &str| {
+        let action = Action::Sql(format!("SELECT COUNT(*) FROM {table} {predicate}"));
+        let (_, grid) = success(run(worker, &observer, None, action, 20, 5));
+        grid.rows[0][0].clone().unwrap()
+    };
+    let (pending, _) = success(sql(
         &mut worker,
         &format!("INSERT INTO {table} (id,payload) VALUES {values}"),
     ));
+    assert_eq!(pending.transaction, Some(true));
+    assert_eq!(observe(&mut worker, ""), "0");
+    let denied = transact(
+        &mut worker,
+        &profile,
+        TransactionAction::SetAutocommit(true),
+    );
+    assert!(denied.2);
+    assert!(denied.0.err().unwrap().contains("请先提交或回滚"));
+    assert_eq!(observe(&mut worker, ""), "0");
+    let (committed, _) = success(transact(&mut worker, &profile, TransactionAction::Commit));
+    assert_eq!(committed.transaction, Some(false));
+    assert_eq!(committed.autocommit, Some(false));
+    assert_eq!(observe(&mut worker, ""), "31");
     let (catalog, _) = success(run(&mut worker, &profile, None, Action::Objects, 20, 5));
     assert!(catalog.objects.unwrap().contains(&object));
     let (structure, _) = success(run(
@@ -148,9 +196,12 @@ fn mysql_live() {
         &format!("INSERT INTO {table} (id) VALUES (100)"),
     ));
     assert_eq!(
-        success(sql(&mut worker, "ROLLBACK")).0.transaction,
+        success(transact(&mut worker, &profile, TransactionAction::Rollback))
+            .0
+            .transaction,
         Some(false)
     );
+    assert_eq!(observe(&mut worker, "WHERE id=100"), "0");
     assert!(
         success(sql(
             &mut worker,
@@ -161,6 +212,10 @@ fn mysql_live() {
         .is_empty()
     );
 
+    success(sql(
+        &mut worker,
+        &format!("INSERT INTO {table} (id) VALUES (101)"),
+    ));
     let deadline = run(
         &mut worker,
         &profile,
@@ -171,7 +226,8 @@ fn mysql_live() {
     );
     assert!(deadline.0.err().unwrap().contains("已超时"));
     assert!(!deadline.2);
-    success(run(
+    assert_eq!(observe(&mut worker, "WHERE id=101"), "0");
+    let (reconnected, _) = success(run(
         &mut worker,
         &profile,
         Some(&password),
@@ -179,6 +235,7 @@ fn mysql_live() {
         20,
         5,
     ));
+    assert_eq!(reconnected.autocommit, Some(false));
     success(sql(&mut worker, &format!("DROP TABLE {table}")));
 
     let mut pending = worker.start(

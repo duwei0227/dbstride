@@ -15,6 +15,27 @@ cargo run --locked -- --config ./connections.toml --connection local-mysql
 
 按 `F2` 新建连接。点击「MySQL」或「Redis」可切换数据库类型，也可按 `Tab` 聚焦选项，再用方向键、空格或 `Enter` 切换。按 `F5` 测试，`F2` 保存，保存后按 `F4` 连接。编辑连接使用 `F3`，断开、重连、清除凭据和删除连接在 `F12` 菜单中。
 
+## Linux x86-64 安装与构建
+
+从 [GitHub Releases](https://github.com/duwei0227/dbstride/releases) 下载 `dbstride`。这是使用 musl 静态链接的 Linux x86-64 可执行文件，运行时无需系统 glibc。
+
+```sh
+chmod +x dbstride
+./dbstride
+```
+
+GitHub Actions 在 Ubuntu 22.04 上构建。也可以在同一环境安装 Rust 1.89 或更新版本后，从源码构建。
+
+```sh
+sudo apt-get install build-essential pkg-config musl-tools
+rustup target add x86_64-unknown-linux-musl
+CC_x86_64_unknown_linux_musl=musl-gcc \
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=gcc \
+    cargo build --release --locked --target x86_64-unknown-linux-musl --bin dbstride
+```
+
+本地可执行文件位于 `target/x86_64-unknown-linux-musl/release/dbstride`。GitHub Actions 可手动触发 Linux 构建并下载产物。推送与 `Cargo.toml` 版本一致的 `vX.Y.Z` 标签会在测试通过后发布到 GitHub Releases。
+
 ## 连接配置
 
 默认使用系统用户配置目录中的 `dbstride/connections.toml`，例如 Linux 的 `~/.config/dbstride/connections.toml`。指定 `--config` 时，该文件也是界面保存的目标。示例：

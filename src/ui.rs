@@ -155,6 +155,10 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         .sidebar_top
         .min(selected)
         .max(selected.saturating_sub(height.saturating_sub(1)));
+    let last_schema = items.iter().rev().find_map(|item| match item {
+        SidebarItem::Schema(name) => Some(name),
+        _ => None,
+    });
     for (index, item) in items.iter().enumerate().skip(app.sidebar_top).take(height) {
         let row = line_area(list, (index - app.sidebar_top) as u16);
         let width = usize::from(row.width);
@@ -185,11 +189,14 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             }
             SidebarItem::Schema(name) => {
                 let expanded = app.view().is_some_and(|view| view.expanded.contains(name));
+                let branch = if last_schema == Some(name) {
+                    "└─"
+                } else {
+                    "├─"
+                };
+                let arrow = if expanded { "▾" } else { "▸" };
                 (
-                    Line::raw(query::preview(
-                        &format!("{} {name}", if expanded { "▾" } else { "▸" }),
-                        width,
-                    )),
+                    Line::raw(query::preview(&format!("  {branch} {arrow} {name}"), width)),
                     false,
                 )
             }
@@ -198,8 +205,22 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                     .view()
                     .and_then(|view| view.preview.as_ref())
                     .is_some_and(|preview| preview.object == *object);
+                let guide = if last_schema == Some(&object.schema) {
+                    " "
+                } else {
+                    "│"
+                };
+                let branch = if matches!(items.get(index + 1), Some(SidebarItem::Object(next)) if next.schema == object.schema)
+                {
+                    "├─"
+                } else {
+                    "└─"
+                };
                 (
-                    Line::raw(query::preview(&format!("  {}", object.name), width)),
+                    Line::raw(query::preview(
+                        &format!("  {guide}  {branch} {}", object.name),
+                        width,
+                    )),
                     active,
                 )
             }
@@ -2062,6 +2083,59 @@ mod editor_tests {
         app.view_mut().unwrap().connected = false;
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         assert!(screen(&terminal).contains("○ mysql (10.1.2.3)"));
+    }
+
+    #[test]
+    fn sidebar_nests_schemas_and_tables_under_the_owning_connection() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = test_app();
+        app.config.connections.push(Profile {
+            name: "other".into(),
+            ..Profile::default()
+        });
+        let view = app.view_mut().unwrap();
+        view.connected = true;
+        view.objects = [
+            ("mysql", "events"),
+            ("mysql", "users"),
+            ("reporting", "daily"),
+        ]
+        .into_iter()
+        .map(|(schema, name)| Object {
+            schema: schema.into(),
+            name: name.into(),
+            view: false,
+        })
+        .collect();
+        view.expanded.insert("mysql".into());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let shown = screen(&terminal);
+        let offsets = [
+            "● mysql (127.0.0.1)",
+            "  ├─ ▾ mysql",
+            "  │  ├─ events",
+            "  │  └─ users",
+            "  └─ ▸ reporting",
+            "○ other (127.0.0.1)",
+        ]
+        .map(|text| {
+            shown
+                .find(text)
+                .unwrap_or_else(|| panic!("missing tree row {text}"))
+        });
+        assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        assert!(matches!(&app.selected, Some(SidebarItem::Schema(name)) if name == "mysql"));
+        app.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("  ├─ ▸ mysql"));
+        assert!(!screen(&terminal).contains("  │  ├─ events"));
     }
 
     #[test]

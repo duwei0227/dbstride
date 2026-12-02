@@ -948,13 +948,15 @@ impl App {
     }
 
     pub fn sidebar_items(&self) -> Vec<SidebarItem> {
-        let mut items = self
-            .config
-            .connections
-            .iter()
-            .map(|p| SidebarItem::Profile(p.name.clone()))
-            .collect::<Vec<_>>();
-        if let Some(view) = self.view() {
+        let mut items = Vec::new();
+        for profile in &self.config.connections {
+            items.push(SidebarItem::Profile(profile.name.clone()));
+            if self.active.as_ref() != Some(&profile.name) {
+                continue;
+            }
+            let Some(view) = self.views.get(&profile.name) else {
+                continue;
+            };
             let mut last = None;
             for object in &view.objects {
                 if last != Some(object.schema.as_str()) {

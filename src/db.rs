@@ -15,10 +15,15 @@ use redis::{
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    fs::File,
+    io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
     sync::{Arc, mpsc},
     time::Duration,
 };
 use tokio::sync::{Mutex, oneshot};
+
+#[path = "mysql_edit.rs"]
+mod mysql_edit;
 
 pub type Row = Vec<Option<String>>;
 
@@ -35,6 +40,40 @@ impl Object {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditTarget {
+    pub object: Object,
+    pub keys: Vec<usize>,
+    pub key_columns: Vec<EditColumn>,
+    pub columns: Vec<Option<EditColumn>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditColumn {
+    pub name: String,
+    pub kind: String,
+    pub nullable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellChange {
+    pub key: Row,
+    pub column: usize,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditConflict {
+    pub change: CellChange,
+    pub current: Option<Option<String>>,
+}
+
+pub enum EditResult {
+    Edited(Vec<Option<String>>),
+    Conflict(EditConflict),
+}
+
 #[derive(Default)]
 pub struct Structure {
     pub fields: Vec<Row>,
@@ -45,6 +84,28 @@ pub struct Structure {
 pub struct Grid {
     pub columns: Vec<String>,
     pub rows: Vec<Row>,
+}
+
+pub struct ResultPages {
+    file: File,
+    offsets: Vec<u64>,
+    page_size: usize,
+}
+
+impl ResultPages {
+    pub fn page_count(&self) -> usize {
+        self.offsets.len()
+    }
+
+    pub fn read_page(&mut self, index: usize) -> Result<Vec<Row>> {
+        let offset = *self.offsets.get(index).context("结果页不存在")?;
+        self.file.seek(SeekFrom::Start(offset))?;
+        BufReader::new(&self.file)
+            .lines()
+            .take(self.page_size)
+            .map(|line| Ok(serde_json::from_str(&line?)?))
+            .collect()
+    }
 }
 
 pub enum Action {
@@ -60,6 +121,7 @@ pub enum Action {
     CompleteKeys(String),
     CompleteColumns(Object),
     Transaction(TransactionAction),
+    EditCells(EditTarget, Vec<CellChange>),
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +154,9 @@ pub struct Outcome {
     pub autocommit: Option<bool>,
     pub affected_rows: Option<u64>,
     pub truncated: bool,
+    pub pages: Option<Box<ResultPages>>,
+    pub edit_target: Option<Box<EditTarget>>,
+    pub edit_result: Option<Box<EditResult>>,
 }
 
 pub struct Failure {
@@ -294,6 +359,7 @@ fn fatal(error: &anyhow::Error) -> bool {
         || error
             .downcast_ref::<redis::RedisError>()
             .is_some_and(|error| error.is_io_error() || error.is_connection_dropped())
+        || error.is::<mysql_edit::RecoveryError>()
 }
 
 enum Session {
@@ -344,7 +410,19 @@ impl Session {
             (Self::Mysql(conn), Action::Objects) => mysql_objects(conn).await,
             (Self::Mysql(conn), Action::Structure(object)) => mysql_structure(conn, &object).await,
             (Self::Mysql(conn), Action::Preview(object, after)) => {
-                mysql_preview(conn, &object, after.as_deref(), limit, output).await
+                mysql_preview(
+                    conn,
+                    &object,
+                    after.as_deref(),
+                    limit,
+                    output,
+                    !profile.read_only,
+                )
+                .await
+            }
+            (Self::Mysql(conn), Action::EditCells(target, changes)) => {
+                ensure!(!profile.read_only, "客户端只读，已阻止执行");
+                mysql_edit::apply(conn, &target, &changes).await
             }
             (Self::Mysql(conn), Action::Transaction(action)) => {
                 mysql_transaction(conn, action).await
@@ -367,7 +445,7 @@ impl Session {
                         ..Outcome::default()
                     }
                 } else {
-                    mysql_query(conn, sql, (), limit, output).await?
+                    mysql_query(conn, sql, limit, output, !profile.read_only).await?
                 };
                 if head == "USE" {
                     outcome.database = conn.query_first("SELECT DATABASE()").await?;
@@ -486,6 +564,7 @@ async fn mysql_preview(
     after: Option<&str>,
     limit: usize,
     output: &Output,
+    editable: bool,
 ) -> Result<Outcome> {
     let primary: Vec<(String, String)> = if object.view {
         Vec::new()
@@ -515,7 +594,13 @@ async fn mysql_preview(
         sql.push_str(&format!(" ORDER BY {escaped}"));
     }
     sql.push_str(&format!(" LIMIT {}", limit + 1));
+    let source = editable
+        .then(|| mysql_edit::Source::preview(object))
+        .flatten();
+    let edit_table = mysql_edit::load_table(conn, source).await?;
     let mut result = conn.exec_iter(sql, params).await?;
+    let mut edit =
+        edit_table.and_then(|table| mysql_edit::Projection::new(table, result.columns_ref()));
     let columns = result
         .columns_ref()
         .iter()
@@ -529,6 +614,9 @@ async fn mysql_preview(
         let Some(row) = result.next().await? else {
             break;
         };
+        if let Some(edit) = &mut edit {
+            edit.inspect(&row);
+        }
         let row = mysql_row(row);
         last = key_index.and_then(|index| row[index].clone());
         rows.push(row);
@@ -537,6 +625,7 @@ async fn mysql_preview(
     result.drop_result().await?;
     let count = rows.len();
     output.send(Update::Rows(rows));
+    let edit_target = edit.and_then(mysql_edit::Projection::target);
     let message = if more && key.is_none() {
         format!("仅显示前 {count} 行 · 缺少单列整数主键")
     } else {
@@ -546,18 +635,24 @@ async fn mysql_preview(
         message,
         truncated: more && key.is_none(),
         next: if more { last } else { None },
+        edit_target,
         ..Outcome::default()
     })
 }
 
-async fn mysql_query<P: Into<mysql_async::Params>>(
+async fn mysql_query(
     conn: &mut Conn,
     sql: &str,
-    params: P,
     limit: usize,
     output: &Output,
+    editable: bool,
 ) -> Result<Outcome> {
-    let mut result = conn.exec_iter(sql, params).await?;
+    let source = editable.then(|| mysql_edit::select_source(sql)).flatten();
+    // Inspect the source first so diagnostics still refer to the user's statement.
+    let edit_table = mysql_edit::load_table(conn, source).await?;
+    let mut result = conn.exec_iter(sql, ()).await?;
+    let mut edit =
+        edit_table.and_then(|table| mysql_edit::Projection::new(table, result.columns_ref()));
     let columns: Vec<_> = result
         .columns_ref()
         .iter()
@@ -573,13 +668,20 @@ async fn mysql_query<P: Into<mysql_async::Params>>(
         });
     }
     output.send(Update::Columns(columns));
+    let limit = limit.max(1);
+    let mut first_page = Vec::new();
     let mut rows = Vec::new();
     let mut count = 0;
     while count < limit {
         let Some(row) = result.next().await? else {
             break;
         };
-        rows.push(mysql_row(row));
+        if let Some(edit) = &mut edit {
+            edit.inspect(&row);
+        }
+        let row = mysql_row(row);
+        first_page.push(row.clone());
+        rows.push(row);
         count += 1;
         if rows.len() == 20 {
             output.send(Update::Rows(std::mem::take(&mut rows)));
@@ -588,18 +690,54 @@ async fn mysql_query<P: Into<mysql_async::Params>>(
     if !rows.is_empty() {
         output.send(Update::Rows(rows));
     }
-    let more = count == limit && result.next().await?.is_some();
-    // Consume the protocol stream so subsequent statements retain the same session.
+    let extra = if count == limit {
+        result.next().await?
+    } else {
+        None
+    };
+    let pages = if let Some(first_extra) = extra {
+        let file = tempfile::tempfile().context("无法创建查询结果缓存")?;
+        let mut writer = BufWriter::new(file);
+        let mut offsets = vec![0];
+        for row in first_page {
+            write_cached_row(&mut writer, &row)?;
+        }
+        let mut next = Some(first_extra);
+        while let Some(row) = next {
+            if count.is_multiple_of(limit) {
+                offsets.push(writer.stream_position()?);
+            }
+            if let Some(edit) = &mut edit {
+                edit.inspect(&row);
+            }
+            write_cached_row(&mut writer, &mysql_row(row))?;
+            count += 1;
+            next = result.next().await?;
+        }
+        let file = writer.into_inner().map_err(|error| error.into_error())?;
+        Some(Box::new(ResultPages {
+            file,
+            offsets,
+            page_size: limit,
+        }))
+    } else {
+        None
+    };
+    // Drain any remaining result sets so subsequent statements retain the same session.
     result.drop_result().await?;
+    let edit_target = edit.and_then(mysql_edit::Projection::target);
     Ok(Outcome {
-        message: if more {
-            format!("仅显示前 {count} 行")
-        } else {
-            format!("{count} 行")
-        },
-        truncated: more,
+        message: format!("{count} 行"),
+        pages,
+        edit_target,
         ..Outcome::default()
     })
+}
+
+fn write_cached_row(writer: &mut BufWriter<File>, row: &Row) -> Result<()> {
+    serde_json::to_writer(&mut *writer, row)?;
+    writer.write_all(b"\n")?;
+    Ok(())
 }
 
 fn mysql_row(row: MysqlRow) -> Row {

@@ -4,8 +4,8 @@ use crossterm::event::{
 use dbstride::{
     config::{self, Config, Driver, Password, Profile},
     db::{
-        Action, Failure, Grid, Object, Outcome, Pending, Structure, TransactionAction, Update,
-        Worker,
+        Action, CellChange, EditColumn, EditConflict, EditResult, EditTarget, Failure, Grid,
+        Object, Outcome, Pending, ResultPages, Row, Structure, TransactionAction, Update, Worker,
     },
     query,
 };
@@ -57,6 +57,16 @@ pub enum Click {
     Commit,
     Rollback,
     ErrorDetails,
+    EditCell,
+    EditDetail(usize, usize),
+    EditNull,
+    SaveCell,
+    ReviewEdits,
+    SaveEdits,
+    ConfirmEdits,
+    ViewEditChange(usize),
+    DiscardEdits,
+    UseCurrentValue,
     Stop,
     Complete,
     Limit,
@@ -77,6 +87,7 @@ pub enum Click {
     Format,
     Raw,
     Detail(usize, usize),
+    ScrollColumn(usize),
     Suggestion(usize),
 }
 
@@ -88,6 +99,7 @@ pub struct Cursor {
     pub left: usize,
     pub height: usize,
     pub columns: usize,
+    pub cell_width: usize,
 }
 
 impl Cursor {
@@ -145,6 +157,212 @@ pub struct QueryResult {
     pub error: Option<Failure>,
     pub truncated: bool,
     pub running: bool,
+    pub pages: Option<Box<ResultPages>>,
+    pub page_index: usize,
+    pub edits: ResultEdits,
+}
+
+#[derive(Default)]
+pub struct ResultEdits {
+    pub target: Option<Box<EditTarget>>,
+    pub drafts: Vec<CellChange>,
+    pub applied: Vec<CellChange>,
+    pub inline: Option<CellEditor>,
+    pub status: String,
+    stale: bool,
+    saved: Vec<CellChange>,
+}
+
+impl ResultEdits {
+    pub fn editable_column(&self, row: &Row, column: usize) -> Option<&EditColumn> {
+        let target = self.target.as_ref()?;
+        if self.stale
+            || target.keys.is_empty()
+            || row.get(column).is_none()
+            || target
+                .keys
+                .iter()
+                .any(|&index| row.get(index).is_none_or(Option::is_none))
+        {
+            return None;
+        }
+        if self.value(row, column).0.is_some_and(|value| {
+            value
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\r' | '\n' | '\t'))
+        }) {
+            return None;
+        }
+        target.columns.get(column)?.as_ref()
+    }
+
+    pub fn can_save(&self) -> bool {
+        !self.stale && self.target.is_some() && !self.drafts.is_empty() && self.applied.is_empty()
+    }
+
+    fn set_target(&mut self, target: Option<Box<EditTarget>>) {
+        if self.target == target {
+            return;
+        }
+        if self.unsettled() {
+            self.stale = true;
+            self.status = "表结构已变化，请放弃草稿后重新查询".into();
+        } else {
+            self.saved.clear();
+            self.target = target;
+        }
+    }
+
+    pub fn value<'a>(&'a self, row: &'a Row, column: usize) -> (Option<&'a str>, bool) {
+        if let Some(target) = self.target.as_ref() {
+            for (changes, pending) in [
+                (&self.drafts, true),
+                (&self.applied, true),
+                (&self.saved, false),
+            ] {
+                if let Some(change) = changes.iter().find(|change| {
+                    change.column == column
+                        && change.key.len() == target.keys.len()
+                        && target
+                            .keys
+                            .iter()
+                            .zip(&change.key)
+                            .all(|(&index, value)| row.get(index) == Some(value))
+                }) {
+                    return (change.after.as_deref(), pending);
+                }
+            }
+        }
+        (row.get(column).and_then(Option::as_deref), false)
+    }
+
+    fn key(&self, row: &Row) -> Option<Row> {
+        self.target
+            .as_ref()?
+            .keys
+            .iter()
+            .map(|&index| row.get(index).cloned())
+            .collect()
+    }
+
+    fn unsettled(&self) -> bool {
+        self.inline.is_some() || !self.drafts.is_empty() || !self.applied.is_empty()
+    }
+
+    fn remember(&mut self, change: CellChange) {
+        if let Some(existing) = self.saved.iter_mut().find(|item| same_cell(item, &change)) {
+            *existing = change;
+        } else {
+            self.saved.push(change);
+        }
+    }
+
+    fn settle(&mut self, state: ReceiptState) {
+        if self.applied.is_empty() {
+            return;
+        }
+        let changes = std::mem::take(&mut self.applied);
+        self.status = match state {
+            ReceiptState::Committed => {
+                for change in changes {
+                    self.remember(change);
+                }
+                if self.stale {
+                    "已保存并提交 · 结果已过期，请重新查询"
+                } else {
+                    "已保存并提交"
+                }
+            }
+            ReceiptState::RolledBack => {
+                self.stale = true;
+                "已回滚修改 · 结果已过期，请重新查询"
+            }
+            _ => {
+                self.stale = true;
+                "事务结果未知，请重新查询"
+            }
+        }
+        .into();
+    }
+}
+
+fn same_cell(left: &CellChange, right: &CellChange) -> bool {
+    left.column == right.column && left.key == right.key
+}
+
+pub struct CellEditor {
+    pub row: usize,
+    pub col: usize,
+    pub title: String,
+    pub kind: String,
+    pub nullable: bool,
+    pub null: bool,
+    pub formatted: bool,
+    pub input: TextArea<'static>,
+    pub error: String,
+    key: Row,
+    json_source: Option<(String, String)>,
+}
+
+impl CellEditor {
+    fn text(&self) -> String {
+        self.input.lines().join("\n")
+    }
+
+    fn replace_text(&mut self, text: &str) {
+        self.input = TextArea::new(text.split('\n').map(str::to_owned).collect());
+        self.input
+            .set_cursor_line_style(ratatui::style::Style::default());
+        self.input.move_cursor(CursorMove::End);
+    }
+
+    fn format_json(&mut self, formatted: bool) {
+        if self.kind != "json" || self.null || self.formatted == formatted {
+            return;
+        }
+        let text = self.text();
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(value) => {
+                let replacement = if formatted {
+                    let pretty =
+                        serde_json::to_string_pretty(&value).expect("JSON value serializes");
+                    self.json_source = Some((text, pretty.clone()));
+                    pretty
+                } else if let Some((raw, pretty)) = &self.json_source
+                    && pretty == &text
+                {
+                    raw.clone()
+                } else {
+                    value.to_string()
+                };
+                self.replace_text(&replacement);
+                self.formatted = formatted;
+                self.error.clear();
+            }
+            Err(_) => self.error = "JSON 格式有误，请先修正".into(),
+        }
+    }
+
+    fn input(&mut self, key: KeyEvent) {
+        if self.input.input(key) {
+            self.null = false;
+            self.error.clear();
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        let text: String = text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .chars()
+            .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+            .collect();
+        if !text.is_empty() {
+            self.input.insert_str(text);
+            self.null = false;
+            self.error.clear();
+        }
+    }
 }
 
 pub struct ResultTab {
@@ -221,9 +439,29 @@ impl View {
 
     fn job_result(&mut self, purpose: &Purpose) -> &mut QueryResult {
         match purpose {
-            Purpose::Sql(index) => &mut self.script.tabs[*index].result,
+            Purpose::Sql(index) | Purpose::EditCells(Some(index)) => {
+                &mut self.script.tabs[*index].result
+            }
             _ => &mut self.result,
         }
+    }
+
+    fn unsettled_edits(&self) -> bool {
+        self.result.edits.unsettled()
+            || self
+                .script
+                .tabs
+                .iter()
+                .any(|tab| tab.result.edits.unsettled())
+    }
+
+    pub fn applied_edits(&self) -> bool {
+        !self.result.edits.applied.is_empty()
+            || self
+                .script
+                .tabs
+                .iter()
+                .any(|tab| !tab.result.edits.applied.is_empty())
     }
 
     fn settle_receipts(&mut self, state: ReceiptState) {
@@ -235,6 +473,7 @@ impl View {
             {
                 receipt.state = state;
             }
+            result.edits.settle(state);
         }
     }
 }
@@ -245,6 +484,8 @@ pub struct Detail {
     pub json: Option<String>,
     pub formatted: bool,
     pub scroll: u16,
+    pub edit: Option<(usize, usize)>,
+    review: Option<(bool, usize)>,
 }
 
 pub enum Modal {
@@ -256,6 +497,13 @@ pub enum Modal {
         left: usize,
     },
     Detail(Detail),
+    CellEditor(Box<CellEditor>),
+    ReviewEdits {
+        confirm: bool,
+        scroll: usize,
+    },
+    EditConflict(Box<EditConflict>),
+    ConfirmEditCommit,
     Manage(usize),
     EnableAutocommit {
         confirm: bool,
@@ -594,6 +842,7 @@ enum Purpose {
     Objects,
     Query,
     Sql(usize),
+    EditCells(Option<usize>),
     Transaction(TransactionAction),
     Preview,
     Structure(Object),
@@ -624,6 +873,7 @@ pub struct App {
     pub hits: Vec<(Rect, Click)>,
     pub notice: String,
     pub exit: bool,
+    last_cell_click: Option<(usize, usize, Instant)>,
 }
 
 impl App {
@@ -645,6 +895,7 @@ impl App {
             hits: Vec::new(),
             notice: String::new(),
             exit: false,
+            last_cell_click: None,
         };
         if let Some(name) = initial {
             anyhow::ensure!(
@@ -719,6 +970,14 @@ impl App {
     }
 
     fn select_profile(&mut self, name: &str, connect: bool) {
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| matches!(job.purpose, Purpose::EditCells(_)))
+        {
+            self.notice = "正在保存结果集修改".into();
+            return;
+        }
         self.active = Some(name.into());
         self.selected = Some(SidebarItem::Profile(name.into()));
         self.views.entry(name.into()).or_default();
@@ -757,7 +1016,15 @@ impl App {
         let secret = self.secrets.get(&owner).cloned();
         let view = self.views.get_mut(&owner).expect("job owner has a view");
         if matches!(purpose, Purpose::Query | Purpose::Preview | Purpose::Scan) {
+            let edits = if matches!(purpose, Purpose::Preview) {
+                let mut edits = std::mem::take(&mut view.result.edits);
+                edits.saved.clear();
+                edits
+            } else {
+                ResultEdits::default()
+            };
             view.result = QueryResult::default();
+            view.result.edits = edits;
             view.script = ScriptResults::default();
         }
         let status = match purpose {
@@ -767,8 +1034,12 @@ impl App {
             _ => "正在等待…",
         };
         let result = view.job_result(&purpose);
-        result.error = None;
-        result.status = status.into();
+        if matches!(purpose, Purpose::EditCells(_)) {
+            result.edits.status = "正在保存修改…".into();
+        } else {
+            result.error = None;
+            result.status = status.into();
+        }
         result.running = true;
         let limit = if matches!(purpose, Purpose::Preview) {
             view.preview
@@ -882,6 +1153,52 @@ impl App {
                 preview.next = None;
             }
         }
+        if let Purpose::EditCells(tab) = job.purpose {
+            match result {
+                Ok(outcome) => {
+                    view.transaction = outcome.transaction.unwrap_or(view.transaction);
+                    view.autocommit = outcome.autocommit.unwrap_or(view.autocommit);
+                    let pending = view.transaction;
+                    let edits = &mut view.job_result(&job.purpose).edits;
+                    match outcome.edit_result.map(|result| *result) {
+                        Some(EditResult::Conflict(conflict)) => {
+                            edits.status = "有并发修改，未保存".into();
+                            if active && tab.is_none_or(|index| index == view.script.selected) {
+                                self.modal = Some(Modal::EditConflict(Box::new(conflict)));
+                            }
+                        }
+                        Some(EditResult::Edited(values)) if values.len() == edits.drafts.len() => {
+                            let mut changes = std::mem::take(&mut edits.drafts);
+                            for (change, value) in changes.iter_mut().zip(values) {
+                                change.after = value;
+                            }
+                            if pending {
+                                edits.applied = changes;
+                                edits.status = "已保存至事务 · 待提交".into();
+                            } else {
+                                for change in changes {
+                                    edits.remember(change);
+                                }
+                                edits.status = "已保存并提交".into();
+                            }
+                        }
+                        _ => edits.status = "无法确认保存结果，请重新查询".into(),
+                    }
+                }
+                Err(error) => {
+                    let edits = &mut view.job_result(&job.purpose).edits;
+                    edits.status = if connected {
+                        format!("保存失败 · {}", error.summary)
+                    } else {
+                        format!("保存结果未知 · {}", error.summary)
+                    };
+                    if active {
+                        self.notice.clone_from(&edits.status);
+                    }
+                }
+            }
+            return;
+        }
         match result {
             Err(mut error) => {
                 if had_transaction && !connected {
@@ -983,6 +1300,15 @@ impl App {
                     view.more_keys = outcome.more_keys;
                 }
                 let result = view.job_result(&job.purpose);
+                if matches!(job.purpose, Purpose::Sql(_) | Purpose::Preview) {
+                    result.edits.set_target(outcome.edit_target);
+                    if result.edits.stale {
+                        result.grid.rows.clear();
+                    }
+                }
+                if matches!(job.purpose, Purpose::Sql(_)) {
+                    result.pages = outcome.pages;
+                }
                 if !outcome.message.is_empty() {
                     result.status = outcome.message;
                 }
@@ -1050,7 +1376,12 @@ impl App {
         if self.busy() {
             return;
         }
+        if self.view().is_some_and(View::unsettled_edits) {
+            self.notice = "请先处理结果集中的修改，再打开其他表".into();
+            return;
+        }
         if let Some(view) = self.view_mut() {
+            view.result.edits = ResultEdits::default();
             view.preview = Some(Preview {
                 object: object.clone(),
                 pages: vec![None],
@@ -1064,6 +1395,33 @@ impl App {
     }
 
     fn page(&mut self, forward: bool) {
+        if let Some(view) = self.view_mut() {
+            let result = view.shown_result_mut();
+            if let Some(pages) = &mut result.pages {
+                let target = if forward {
+                    result
+                        .page_index
+                        .checked_add(1)
+                        .filter(|&index| index < pages.page_count())
+                } else {
+                    result.page_index.checked_sub(1)
+                };
+                if let Some(index) = target {
+                    match pages.read_page(index) {
+                        Ok(rows) => {
+                            result.grid.rows = rows;
+                            result.page_index = index;
+                            result.cursor.row = 0;
+                            result.cursor.top = 0;
+                            self.focus = Focus::Results;
+                            self.notice.clear();
+                        }
+                        Err(error) => self.notice = format!("无法读取结果页 · {error}"),
+                    }
+                }
+                return;
+            }
+        }
         if self.busy() {
             return;
         }
@@ -1097,6 +1455,10 @@ impl App {
 
     fn run(&mut self, current_statement: bool) {
         if self.busy() {
+            return;
+        }
+        if self.view().is_some_and(View::unsettled_edits) {
+            self.notice = "请先处理结果集中的修改，再执行 SQL".into();
             return;
         }
         let Some(driver) = self.profile().map(|p| p.driver) else {
@@ -1348,11 +1710,21 @@ impl App {
         let Some(view) = self.view() else {
             return;
         };
-        let grid = &view.shown_result().grid;
-        let Some(value) = grid.rows.get(row).and_then(|row| row.get(col)) else {
+        let result = view.shown_result();
+        let Some(values) = result
+            .grid
+            .rows
+            .get(row)
+            .filter(|values| values.get(col).is_some())
+        else {
             return;
         };
-        let raw = value.clone().unwrap_or_else(|| "NULL".into());
+        let raw = result
+            .edits
+            .value(values, col)
+            .0
+            .unwrap_or("NULL")
+            .to_owned();
         let json = if raw.trim_start().starts_with(['{', '[']) {
             serde_json::from_str::<serde_json::Value>(&raw)
                 .ok()
@@ -1360,13 +1732,289 @@ impl App {
         } else {
             None
         };
-        let title = format!("{} · 第 {} 行", grid.columns[col], row + 1);
+        let title = format!("{} · 第 {} 行", result.grid.columns[col], row + 1);
+        let edit = (view.connected
+            && !view.applied_edits()
+            && result.edits.editable_column(values, col).is_some())
+        .then_some((row, col));
         self.modal = Some(Modal::Detail(Detail {
             title,
             raw,
             formatted: json.is_some(),
             json,
             scroll: 0,
+            edit,
+            review: None,
+        }));
+    }
+
+    fn selected_cell(&self) -> Option<(usize, usize)> {
+        self.view().map(|view| {
+            let cursor = &view.shown_result().cursor;
+            (cursor.row, cursor.col)
+        })
+    }
+
+    fn cell_clipped(&self, row: usize, col: usize) -> bool {
+        let Some(result) = self.view().map(View::shown_result) else {
+            return false;
+        };
+        let Some(values) = result.grid.rows.get(row) else {
+            return false;
+        };
+        let value = result.edits.value(values, col).0.unwrap_or("NULL");
+        value.contains(['\r', '\n']) || query::preview(value, result.cursor.cell_width) != value
+    }
+
+    fn edit_cell(&mut self, row: usize, col: usize, full: bool) {
+        if self.busy()
+            || self
+                .profile()
+                .is_none_or(|profile| profile.driver != Driver::Mysql)
+        {
+            return;
+        }
+        if self.profile().is_some_and(|profile| profile.read_only) {
+            self.notice = "客户端只读，无法编辑单元格".into();
+            return;
+        }
+        let full = full || self.cell_clipped(row, col);
+        let Some(view) = self.view_mut() else {
+            return;
+        };
+        if !view.connected {
+            self.notice = "连接已断开，请重连后编辑".into();
+            return;
+        }
+        if view.applied_edits() {
+            self.notice = "请先提交或回滚已保存的修改".into();
+            return;
+        }
+        let result = view.shown_result_mut();
+        let Some(values) = result.grid.rows.get(row) else {
+            return;
+        };
+        let Some(target) = result.edits.target.as_ref() else {
+            self.notice = "编辑需要可定位到原表、且包含完整主键的 InnoDB 单表结果".into();
+            return;
+        };
+        let Some(column) = result.edits.editable_column(values, col) else {
+            self.notice = "该字段只读或无法根据当前行的主键安全编辑".into();
+            return;
+        };
+        let Some(key) = result.edits.key(values) else {
+            return;
+        };
+        let value = result.edits.value(values, col).0.unwrap_or("");
+        let primary = key
+            .iter()
+            .map(|value| value.as_deref().unwrap_or("NULL"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut editor = CellEditor {
+            row,
+            col,
+            title: format!(
+                "{} · 主键 ({primary}) · {}",
+                target.object.label(),
+                column.name
+            ),
+            kind: column.kind.clone(),
+            nullable: column.nullable,
+            null: result.edits.value(values, col).0.is_none(),
+            formatted: false,
+            input: TextArea::default(),
+            error: String::new(),
+            key,
+            json_source: None,
+        };
+        editor.replace_text(value);
+        if full {
+            self.modal = Some(Modal::CellEditor(Box::new(editor)));
+        } else {
+            result.edits.inline = Some(editor);
+        }
+        self.focus = Focus::Results;
+        self.completion = None;
+        self.notice.clear();
+    }
+
+    fn stage_cell(&mut self, editor: &mut CellEditor) -> bool {
+        let after = if editor.null {
+            None
+        } else {
+            let text = editor.text();
+            if editor.kind == "json" && serde_json::from_str::<serde_json::Value>(&text).is_err() {
+                editor.error = "JSON 格式有误，请先修正".into();
+                return false;
+            }
+            Some(text)
+        };
+        let Some(result) = self.view_mut().map(View::shown_result_mut) else {
+            return true;
+        };
+        let Some(row) = result.grid.rows.get(editor.row) else {
+            return true;
+        };
+        let mut change = CellChange {
+            key: editor.key.clone(),
+            column: editor.col,
+            before: None,
+            after,
+        };
+        let edits = &mut result.edits;
+        let draft = edits
+            .drafts
+            .iter()
+            .position(|item| same_cell(item, &change));
+        change.before = draft.map_or_else(
+            || edits.value(row, editor.col).0.map(str::to_owned),
+            |index| edits.drafts[index].before.clone(),
+        );
+        let unchanged = change.before == change.after
+            || editor.kind == "json"
+                && change
+                    .before
+                    .as_deref()
+                    .zip(change.after.as_deref())
+                    .is_some_and(|(a, b)| {
+                        serde_json::from_str::<serde_json::Value>(a).ok()
+                            == serde_json::from_str::<serde_json::Value>(b).ok()
+                    });
+        match (draft, unchanged) {
+            (Some(index), true) => {
+                edits.drafts.remove(index);
+            }
+            (Some(index), false) => edits.drafts[index] = change,
+            (None, false) => edits.drafts.push(change),
+            _ => {}
+        }
+        edits.status.clear();
+        true
+    }
+
+    fn finish_inline(&mut self, save: bool) -> bool {
+        let Some(mut editor) = self
+            .view_mut()
+            .and_then(|view| view.shown_result_mut().edits.inline.take())
+        else {
+            return true;
+        };
+        if save && !self.stage_cell(&mut editor) {
+            self.view_mut().unwrap().shown_result_mut().edits.inline = Some(editor);
+            return false;
+        }
+        true
+    }
+
+    fn review_edits(&mut self, confirm: bool) {
+        if confirm && self.view().is_some_and(View::applied_edits) {
+            self.notice = "请先提交或回滚已保存的修改".into();
+            return;
+        }
+        if confirm && !self.view().is_some_and(|view| view.connected) {
+            self.notice = "连接已断开，请重连后保存".into();
+            return;
+        }
+        if confirm
+            && !self
+                .view()
+                .is_some_and(|view| view.shown_result().edits.can_save())
+        {
+            return;
+        }
+        if !self.busy()
+            && self
+                .view()
+                .is_some_and(|view| !view.shown_result().edits.drafts.is_empty())
+        {
+            self.modal = Some(Modal::ReviewEdits { confirm, scroll: 0 });
+        }
+    }
+
+    fn save_edits(&mut self) {
+        if self.busy() {
+            return;
+        }
+        let Some(view) = self
+            .view()
+            .filter(|view| view.connected && !view.applied_edits())
+        else {
+            return;
+        };
+        let edits = &view.shown_result().edits;
+        let Some(target) = edits.target.as_deref() else {
+            return;
+        };
+        if !edits.can_save() {
+            return;
+        }
+        let tab = (!view.script.tabs.is_empty()).then_some(view.script.selected);
+        self.start(
+            Action::EditCells(target.clone(), edits.drafts.clone()),
+            Purpose::EditCells(tab),
+        );
+    }
+
+    fn rebase_conflict(&mut self, conflict: EditConflict) {
+        let Some(current) = conflict.current else {
+            return;
+        };
+        if let Some(view) = self.view_mut() {
+            let edits = &mut view.shown_result_mut().edits;
+            let mut known = conflict.change.clone();
+            known.after.clone_from(&current);
+            edits.remember(known);
+            if let Some(index) = edits
+                .drafts
+                .iter()
+                .position(|change| same_cell(change, &conflict.change))
+            {
+                if edits.drafts[index].after == current {
+                    edits.drafts.remove(index);
+                } else {
+                    edits.drafts[index].before = current;
+                }
+            }
+            edits.status = "已采用数据库当前值作为原值，请复核后保存".into();
+        }
+    }
+
+    fn view_edit_change(&mut self, index: usize) {
+        let Some(Modal::ReviewEdits { confirm, scroll }) = self.modal else {
+            return;
+        };
+        let Some(edits) = self.view().map(|view| &view.shown_result().edits) else {
+            return;
+        };
+        let Some(change) = edits.drafts.get(index) else {
+            return;
+        };
+        let heading = edits
+            .target
+            .as_ref()
+            .and_then(|target| target.columns.get(change.column))
+            .and_then(Option::as_ref)
+            .map_or("单元格", |column| column.name.as_str());
+        fn describe(value: &Option<String>) -> String {
+            match value.as_deref() {
+                None => "SQL NULL".into(),
+                Some("") => "空字符串".into(),
+                Some(value) => format!("文本\n{value}"),
+            }
+        }
+        self.modal = Some(Modal::Detail(Detail {
+            title: format!("{heading} · 改动全文"),
+            raw: format!(
+                "原值 · {}\n\n新值 · {}",
+                describe(&change.before),
+                describe(&change.after)
+            ),
+            json: None,
+            formatted: false,
+            scroll: 0,
+            edit: None,
+            review: Some((confirm, scroll)),
         }));
     }
 
@@ -1387,6 +2035,14 @@ impl App {
 
     fn save_form(&mut self, form: &mut Form) -> anyhow::Result<()> {
         anyhow::ensure!(!self.busy(), "请等待当前操作完成");
+        anyhow::ensure!(
+            !form
+                .original
+                .as_ref()
+                .and_then(|name| self.views.get(name))
+                .is_some_and(View::unsettled_edits),
+            "请先处理此连接的结果集修改"
+        );
         let mut profile = form.build()?;
         let mut proposed = self.config.clone();
         let original = form.original.as_deref();
@@ -1568,6 +2224,8 @@ impl App {
                 json: None,
                 formatted: false,
                 scroll: 0,
+                edit: None,
+                review: None,
             }));
         }
     }
@@ -1589,6 +2247,11 @@ impl App {
         let Some(profile) = self.profile().cloned() else {
             return Ok(());
         };
+        anyhow::ensure!(
+            !matches!(target, Confirmation::Remove)
+                || !self.view().is_some_and(View::unsettled_edits),
+            "请先处理此连接的结果集修改"
+        );
         let mut proposed = self.config.clone();
         match target {
             Confirmation::Remove => proposed
@@ -1635,6 +2298,7 @@ impl App {
         match event {
             Input::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
             Input::Paste(text) => match &mut self.modal {
+                Some(Modal::CellEditor(editor)) => editor.paste(&text),
                 Some(Modal::Form(form)) => form.paste(text),
                 Some(Modal::Filter(prefix)) => {
                     prefix.extend(text.chars().filter(|ch| !ch.is_control()))
@@ -1651,6 +2315,19 @@ impl App {
                         view.editor.insert_str(text);
                     }
                 }
+                None if self.focus == Focus::Results => {
+                    if let Some(mut editor) = self
+                        .view_mut()
+                        .and_then(|view| view.shown_result_mut().edits.inline.take())
+                    {
+                        editor.paste(&text);
+                        if text.contains(['\r', '\n', '\t']) {
+                            self.modal = Some(Modal::CellEditor(Box::new(editor)));
+                        } else if let Some(view) = self.view_mut() {
+                            view.shown_result_mut().edits.inline = Some(editor);
+                        }
+                    }
+                }
                 _ => {}
             },
             Input::Mouse(mouse) => {
@@ -1663,6 +2340,11 @@ impl App {
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         if let Some(action) = hit {
+                            self.click(action);
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) if self.modal.is_none() => {
+                        if let Some(action @ Click::ScrollColumn(_)) = hit {
                             self.click(action);
                         }
                     }
@@ -1691,7 +2373,8 @@ impl App {
                             }
                         } else if matches!(hit, Some(Click::Sidebar(_))) {
                             self.sidebar_move(dy);
-                        } else if matches!(hit, Some(Click::Detail(_, _))) {
+                        } else if matches!(hit, Some(Click::Detail(_, _) | Click::ScrollColumn(_)))
+                        {
                             self.move_results(
                                 if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                                     0
@@ -1707,7 +2390,11 @@ impl App {
                         }
                     }
                     MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
-                        if self.modal.is_none() && matches!(hit, Some(Click::Detail(_, _))) =>
+                        if self.modal.is_none()
+                            && matches!(
+                                hit,
+                                Some(Click::Detail(_, _) | Click::ScrollColumn(_))
+                            ) =>
                     {
                         self.move_results(
                             0,
@@ -1742,6 +2429,9 @@ impl App {
     fn move_results(&mut self, dy: isize, dx: isize) {
         if let Some(view) = self.view_mut() {
             let result = view.shown_result_mut();
+            if result.edits.inline.is_some() {
+                return;
+            }
             result
                 .cursor
                 .move_by(dy, dx, result.grid.rows.len(), result.grid.columns.len());
@@ -1749,6 +2439,13 @@ impl App {
     }
 
     fn select_result(&mut self, index: usize) {
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| matches!(job.purpose, Purpose::EditCells(_)))
+        {
+            return;
+        }
         if let Some(view) = self.view_mut()
             && index < view.script.tabs.len()
         {
@@ -1759,12 +2456,17 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) {
+        self.last_cell_click = None;
         if key.code == KeyCode::F(10)
             || (key.code == KeyCode::Char('c')
                 && key.modifiers == KeyModifiers::CONTROL
-                && self.focus != Focus::Editor)
+                && self.focus != Focus::Editor
+                && self.modal.is_none()
+                && !self
+                    .view()
+                    .is_some_and(|view| view.shown_result().edits.inline.is_some()))
         {
-            self.exit = true;
+            self.request_exit();
             return;
         }
         if self.modal.is_some() {
@@ -1796,6 +2498,47 @@ impl App {
                 }
                 _ => self.completion = None,
             }
+        }
+        if self
+            .view()
+            .is_some_and(|view| view.shown_result().edits.inline.is_some())
+        {
+            match key.code {
+                KeyCode::Esc => {
+                    self.finish_inline(false);
+                }
+                KeyCode::Enter => {
+                    self.finish_inline(true);
+                }
+                KeyCode::Tab | KeyCode::BackTab => {
+                    if self.finish_inline(true) {
+                        self.move_results(
+                            0,
+                            if key.code == KeyCode::BackTab
+                                || key.modifiers.contains(KeyModifiers::SHIFT)
+                            {
+                                -1
+                            } else {
+                                1
+                            },
+                        );
+                    }
+                }
+                KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if self.finish_inline(true) {
+                        self.review_edits(true);
+                    }
+                }
+                _ => {
+                    if let Some(editor) = self
+                        .view_mut()
+                        .and_then(|view| view.shown_result_mut().edits.inline.as_mut())
+                    {
+                        editor.input(key);
+                    }
+                }
+            }
+            return;
         }
         let action = match key.code {
             KeyCode::F(1) => {
@@ -1898,6 +2641,18 @@ impl App {
                     KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         self.open_error_details()
                     }
+                    KeyCode::Char('e' | 'E')
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        if let Some((row, col)) = self.selected_cell() {
+                            self.edit_cell(row, col, false);
+                        }
+                    }
+                    KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.review_edits(true)
+                    }
                     KeyCode::Enter
                         if self.view().is_some_and(|view| {
                             let result = view.shown_result();
@@ -1907,15 +2662,41 @@ impl App {
                         self.open_error_details()
                     }
                     KeyCode::Enter => {
-                        if let Some(view) = self.view() {
-                            let cursor = &view.shown_result().cursor;
-                            self.open_detail(cursor.row, cursor.col);
+                        if let Some((row, col)) = self.selected_cell() {
+                            if self.cell_clipped(row, col) {
+                                self.open_detail(row, col);
+                            } else if self.cell_editable(row, col) {
+                                self.edit_cell(row, col, false);
+                            }
                         }
                     }
                     _ => {}
                 }
             }
         }
+    }
+
+    fn request_exit(&mut self) {
+        if self.views.values().any(View::unsettled_edits) {
+            self.notice = "请先在结果状态栏保存或放弃修改，再退出".into();
+        } else {
+            self.exit = true;
+        }
+    }
+
+    fn cell_editable(&self, row: usize, col: usize) -> bool {
+        self.profile()
+            .is_some_and(|profile| !profile.read_only && profile.driver == Driver::Mysql)
+            && self.view().is_some_and(|view| {
+                let result = view.shown_result();
+                view.connected
+                    && !view.applied_edits()
+                    && result
+                        .grid
+                        .rows
+                        .get(row)
+                        .is_some_and(|values| result.edits.editable_column(values, col).is_some())
+            })
     }
 
     fn close_modal(&mut self) {
@@ -1925,6 +2706,10 @@ impl App {
             .filter(|job| matches!(job.purpose, Purpose::Test))
         {
             job.pending.cancel();
+        } else if let Some(Modal::Detail(detail)) = &self.modal
+            && let Some((confirm, scroll)) = detail.review
+        {
+            self.modal = Some(Modal::ReviewEdits { confirm, scroll });
         } else {
             self.modal = None;
         }
@@ -1980,6 +2765,12 @@ impl App {
                 });
             }
             Modal::Detail(mut detail) => {
+                if matches!(key.code, KeyCode::Char('e' | 'E'))
+                    && let Some((row, col)) = detail.edit
+                {
+                    self.edit_cell(row, col, true);
+                    return;
+                }
                 if matches!(key.code, KeyCode::Tab | KeyCode::Char('j' | 'r'))
                     && detail.json.is_some()
                 {
@@ -1993,6 +2784,56 @@ impl App {
                     detail.scroll = detail.scroll.saturating_add_signed(scroll_delta(key.code));
                 }
                 self.modal = Some(Modal::Detail(detail));
+            }
+            Modal::CellEditor(mut editor) => {
+                if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    if self.stage_cell(&mut editor) {
+                        return;
+                    }
+                } else {
+                    editor.input(key);
+                }
+                self.modal = Some(Modal::CellEditor(editor));
+            }
+            Modal::ReviewEdits {
+                confirm,
+                mut scroll,
+            } => {
+                if key.code == KeyCode::Enter
+                    && !self.busy()
+                    && self.view().is_some_and(|view| {
+                        view.connected
+                            && !view.applied_edits()
+                            && view.shown_result().edits.can_save()
+                    })
+                {
+                    if confirm {
+                        self.save_edits();
+                    } else {
+                        self.review_edits(true);
+                    }
+                    return;
+                }
+                if let KeyCode::Char(digit @ '1'..='7') = key.code {
+                    self.modal = Some(Modal::ReviewEdits { confirm, scroll });
+                    self.view_edit_change(scroll + (digit as usize - '1' as usize));
+                    return;
+                }
+                let max = self.view().map_or(0, |view| {
+                    view.shown_result().edits.drafts.len().saturating_sub(1)
+                });
+                scroll = scroll
+                    .saturating_add_signed(isize::from(scroll_delta(key.code)))
+                    .min(max);
+                self.modal = Some(Modal::ReviewEdits { confirm, scroll });
+            }
+            Modal::EditConflict(conflict) => self.modal = Some(Modal::EditConflict(conflict)),
+            Modal::ConfirmEditCommit => {
+                if key.code == KeyCode::Enter {
+                    self.execute_transaction(TransactionAction::Commit);
+                } else {
+                    self.modal = Some(Modal::ConfirmEditCommit);
+                }
             }
             Modal::Manage(mut selected) => {
                 match key.code {
@@ -2087,14 +2928,85 @@ impl App {
                     self.execute_transaction(TransactionAction::CommitAndEnable);
                 }
                 Click::Format | Click::Raw => {
-                    if let Some(Modal::Detail(detail)) = &mut self.modal {
-                        detail.formatted = matches!(action, Click::Format);
-                        detail.scroll = 0;
+                    let formatted = matches!(action, Click::Format);
+                    match &mut self.modal {
+                        Some(Modal::Detail(detail)) => {
+                            detail.formatted = formatted;
+                            detail.scroll = 0;
+                        }
+                        Some(Modal::CellEditor(editor)) => editor.format_json(formatted),
+                        _ => {}
                     }
+                }
+                Click::EditDetail(row, col) if matches!(self.modal, Some(Modal::Detail(_))) => {
+                    self.modal = None;
+                    self.edit_cell(row, col, true);
+                }
+                Click::EditNull => {
+                    if let Some(Modal::CellEditor(editor)) = &mut self.modal
+                        && editor.nullable
+                    {
+                        editor.null = !editor.null;
+                        editor.error.clear();
+                    }
+                }
+                Click::SaveCell if matches!(self.modal, Some(Modal::CellEditor(_))) => {
+                    self.modal_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+                }
+                Click::SaveEdits if matches!(self.modal, Some(Modal::ReviewEdits { .. })) => {
+                    self.review_edits(true);
+                }
+                Click::ConfirmEdits
+                    if matches!(self.modal, Some(Modal::ReviewEdits { confirm: true, .. })) =>
+                {
+                    self.modal = None;
+                    self.save_edits();
+                }
+                Click::ViewEditChange(index) => self.view_edit_change(index),
+                Click::UseCurrentValue if matches!(self.modal, Some(Modal::EditConflict(_))) => {
+                    if let Some(Modal::EditConflict(conflict)) = self.modal.take() {
+                        self.rebase_conflict(*conflict);
+                    }
+                }
+                Click::Commit if matches!(self.modal, Some(Modal::ConfirmEditCommit)) => {
+                    self.modal = None;
+                    self.execute_transaction(TransactionAction::Commit);
                 }
                 _ => {}
             }
             return;
+        }
+        let editing = self
+            .view()
+            .and_then(|view| view.shown_result().edits.inline.as_ref())
+            .map(|editor| (editor.row, editor.col));
+        if let Some((row, col)) = editing {
+            match action {
+                Click::EditNull => {
+                    if let Some(editor) = self
+                        .view_mut()
+                        .and_then(|view| view.shown_result_mut().edits.inline.as_mut())
+                        && editor.nullable
+                    {
+                        editor.null = !editor.null;
+                        editor.error.clear();
+                    }
+                    return;
+                }
+                Click::SaveCell => {
+                    self.finish_inline(true);
+                    return;
+                }
+                Click::Detail(r, c) if (r, c) == (row, col) => return,
+                Click::DiscardEdits => {
+                    self.finish_inline(false);
+                }
+                _ if !self.finish_inline(true) => return,
+                _ => {}
+            }
+        }
+        if !matches!(action, Click::Detail(..)) {
+            self.last_cell_click = None;
         }
         match action {
             Click::Sidebar(item) => {
@@ -2135,9 +3047,33 @@ impl App {
                     self.completion = None;
                 }
             }
+            Click::Commit
+                if self.transaction_available() && self.view().is_some_and(View::applied_edits) =>
+            {
+                self.modal = Some(Modal::ConfirmEditCommit);
+            }
             Click::Commit => self.execute_transaction(TransactionAction::Commit),
             Click::Rollback => self.execute_transaction(TransactionAction::Rollback),
             Click::ErrorDetails => self.open_error_details(),
+            Click::EditCell => {
+                if let Some((row, col)) = self.selected_cell() {
+                    self.edit_cell(row, col, false);
+                }
+            }
+            Click::ReviewEdits => self.review_edits(false),
+            Click::SaveEdits => self.review_edits(true),
+            Click::DiscardEdits if !self.busy() => {
+                if let Some(view) = self.view_mut() {
+                    let edits = &mut view.shown_result_mut().edits;
+                    edits.drafts.clear();
+                    edits.status = if edits.stale {
+                        "已放弃修改 · 请重新查询"
+                    } else {
+                        "已放弃修改"
+                    }
+                    .into();
+                }
+            }
             Click::Stop => {
                 if let Some(job) = &mut self.job {
                     if matches!(job.purpose, Purpose::Sql(_))
@@ -2200,7 +3136,7 @@ impl App {
                     Focus::Editor
                 };
             }
-            Click::Quit => self.exit = true,
+            Click::Quit => self.request_exit(),
             Click::Detail(row, col) => {
                 self.focus = Focus::Results;
                 if let Some(view) = self.view_mut() {
@@ -2208,7 +3144,25 @@ impl App {
                     cursor.row = row;
                     cursor.col = col;
                 }
-                self.open_detail(row, col);
+                if self.cell_editable(row, col) {
+                    let double_click = self.last_cell_click.is_some_and(|(r, c, at)| {
+                        (r, c) == (row, col) && at.elapsed() < std::time::Duration::from_millis(450)
+                    });
+                    self.last_cell_click = (!double_click).then_some((row, col, Instant::now()));
+                    if double_click {
+                        self.edit_cell(row, col, false);
+                    }
+                } else if self.cell_clipped(row, col) {
+                    self.open_detail(row, col);
+                }
+            }
+            Click::ScrollColumn(col) => {
+                if let Some(view) = self.view_mut() {
+                    let result = view.shown_result_mut();
+                    result.cursor.left = col;
+                    result.cursor.col = col;
+                    self.focus = Focus::Results;
+                }
             }
             Click::Suggestion(index) => self.accept(index),
             _ => {}
@@ -2250,6 +3204,140 @@ fn scroll_delta(key: KeyCode) -> i16 {
         KeyCode::Home => i16::MIN,
         KeyCode::End => i16::MAX,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod cell_edit_tests {
+    use super::*;
+
+    fn editable_app() -> App {
+        let mut app = App::new(
+            Config {
+                connections: vec![Profile {
+                    name: "test".into(),
+                    ..Profile::default()
+                }],
+            },
+            "connections.toml".into(),
+            None,
+        )
+        .unwrap();
+        app.focus = Focus::Results;
+        let view = app.view_mut().unwrap();
+        view.connected = true;
+        let result = &mut view.result;
+        result.grid = Grid {
+            columns: vec!["id".into(), "name".into(), "settings".into()],
+            rows: vec![vec![
+                Some("1".into()),
+                Some("短值".into()),
+                Some(r#"{"x":1}"#.into()),
+            ]],
+        };
+        result.cursor.col = 1;
+        result.cursor.cell_width = 8;
+        result.edits.target = Some(Box::new(EditTarget {
+            object: Object {
+                schema: "app".into(),
+                name: "items".into(),
+                view: false,
+            },
+            keys: vec![0],
+            key_columns: vec![EditColumn {
+                name: "id".into(),
+                kind: "int".into(),
+                nullable: false,
+            }],
+            columns: vec![
+                None,
+                Some(EditColumn {
+                    name: "name".into(),
+                    kind: "varchar".into(),
+                    nullable: false,
+                }),
+                Some(EditColumn {
+                    name: "settings".into(),
+                    kind: "json".into(),
+                    nullable: true,
+                }),
+            ],
+        }));
+        app
+    }
+
+    #[test]
+    fn fitting_cell_edits_in_place_and_can_be_discarded() {
+        let mut app = editable_app();
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        assert!(app.view().unwrap().result.edits.inline.is_some());
+        app.on_event(Input::Paste("已改".into()));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let result = &app.view().unwrap().result;
+        assert_eq!(
+            result.edits.value(&result.grid.rows[0], 1),
+            (Some("短值已改"), true)
+        );
+        assert_eq!(result.grid.rows[0][1].as_deref(), Some("短值"));
+        app.click(Click::DiscardEdits);
+        let result = &app.view().unwrap().result;
+        assert_eq!(
+            result.edits.value(&result.grid.rows[0], 1),
+            (Some("短值"), false)
+        );
+        assert_eq!(result.edits.status, "已放弃修改");
+    }
+
+    #[test]
+    fn clipped_json_opens_the_editor_and_keeps_null_distinct() {
+        let mut app = editable_app();
+        let cursor = &mut app.view_mut().unwrap().result.cursor;
+        cursor.col = 2;
+        cursor.cell_width = 4;
+        app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Some(Modal::CellEditor(_))));
+        app.click(Click::Format);
+        assert!(matches!(&app.modal, Some(Modal::CellEditor(edit)) if edit.text().contains('\n')));
+        app.click(Click::Raw);
+        assert!(matches!(&app.modal, Some(Modal::CellEditor(edit)) if edit.text() == r#"{"x":1}"#));
+        app.click(Click::EditNull);
+        app.click(Click::SaveCell);
+        let result = &app.view().unwrap().result;
+        assert_eq!(result.edits.value(&result.grid.rows[0], 2), (None, true));
+        assert_eq!(result.edits.drafts[0].before.as_deref(), Some(r#"{"x":1}"#));
+    }
+
+    #[test]
+    fn multiline_paste_promotes_inline_edit_to_a_dialog() {
+        let mut app = editable_app();
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.on_event(Input::Paste("第一行\r\n第二行".into()));
+        assert!(app.view().unwrap().result.edits.inline.is_none());
+        assert!(
+            matches!(&app.modal, Some(Modal::CellEditor(edit)) if edit.text() == "短值第一行\n第二行")
+        );
+        app.click(Click::SaveCell);
+        assert_eq!(
+            app.view().unwrap().result.edits.drafts[0].after.as_deref(),
+            Some("短值第一行\n第二行")
+        );
+    }
+
+    #[test]
+    fn metadata_changes_cannot_rebind_existing_drafts_to_a_column() {
+        let mut app = editable_app();
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.on_event(Input::Paste("已改".into()));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let edits = &mut app.view_mut().unwrap().result.edits;
+        let original = edits.target.clone();
+        let mut reordered = original.clone().unwrap();
+        reordered.columns.swap(1, 2);
+        edits.set_target(Some(reordered));
+        assert!(!edits.can_save());
+        assert_eq!(edits.target, original);
+        assert_eq!(edits.drafts.len(), 1);
     }
 }
 

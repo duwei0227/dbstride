@@ -1,9 +1,10 @@
 use crate::app::{
-    App, Click, Confirmation, Detail, Field, Focus, Form, Modal, ReceiptState, SidebarItem, View,
+    App, CellEditor, Click, Confirmation, Detail, Field, Focus, Form, Modal, QueryResult,
+    ReceiptState, SidebarItem, View,
 };
 use dbstride::{
     config::{Driver, seed_address},
-    db::{Grid, Object, Row, Structure},
+    db::{EditConflict, EditTarget, Object, Row, Structure},
     query,
 };
 use ratatui::{
@@ -26,6 +27,9 @@ const RESULT_HEADER: Style = Style::new()
     .add_modifier(Modifier::BOLD);
 const RESULT_STRIPE: Style = Style::new().fg(Color::White).bg(Color::Indexed(235));
 const SELECTED: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
+const AMBER: Color = Color::Indexed(214);
+const PENDING_CELL: Style = Style::new().fg(AMBER).add_modifier(Modifier::BOLD);
+const SELECTED_PENDING_CELL: Style = PENDING_CELL.fg(Color::Black).bg(AMBER);
 type Hits = Vec<(Rect, Click)>;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -104,7 +108,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     } else {
         frame.render_widget(
             Line::styled(
-                "方向键移动  PgUp/PgDn 翻屏  Enter 查看完整内容",
+                "方向键移动  PgUp/PgDn 翻屏  Enter 打开单元格",
                 Style::default().fg(DIM),
             ),
             message,
@@ -515,17 +519,23 @@ fn draw_results(
     let inside = border.inner(area);
     frame.render_widget(border, area);
     let result = view.shown_result();
-    let has_footer =
-        result.error.is_none() && (view.preview.is_some() || view.more_keys || result.truncated);
+    let edit_status = !result.edits.drafts.is_empty()
+        || !result.edits.applied.is_empty()
+        || !result.edits.status.is_empty()
+        || (result.edits.target.is_some() && !result.grid.rows.is_empty());
+    let has_footer = result.error.is_none()
+        && (!edit_status || inside.height >= 4)
+        && (view.preview.is_some() || view.more_keys || result.truncated || result.pages.is_some());
     let result_ready = if view.script.tabs.is_empty() {
         ready
     } else {
         !result.running
     };
-    let [heading, body, footer] = Layout::vertical([
+    let [heading, body, footer, cell_status] = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Min(1),
+        Constraint::Min(u16::from(!edit_status || inside.height >= 3)),
         Constraint::Length(u16::from(has_footer)),
+        Constraint::Length(u16::from(edit_status)),
     ])
     .areas(inside);
     if view.script.tabs.is_empty() {
@@ -566,31 +576,45 @@ fn draw_results(
     if has_footer {
         let mut left = footer;
         let page = view.preview.as_ref();
-        if page.is_some_and(|preview| preview.next.is_some()) || view.more_keys {
+        let cached = result.pages.as_ref().map(|pages| pages.page_count());
+        if cached.is_some() || page.is_some_and(|preview| preview.next.is_some()) || view.more_keys
+        {
             left = button_right(
                 frame,
                 left,
                 "下一页",
-                ready && view.connected,
+                cached.map_or(ready && view.connected, |total| {
+                    result.page_index + 1 < total
+                }),
                 false,
                 Click::Next,
                 hits,
             );
         }
-        if page.is_some_and(|preview| preview.pages.len() > 1) {
+        if cached.is_some() || page.is_some_and(|preview| preview.pages.len() > 1) {
             left = button_right(
                 frame,
                 left,
                 "上一页",
-                ready && view.connected,
+                cached.map_or(ready && view.connected, |_| result.page_index > 0),
                 false,
                 Click::Previous,
                 hits,
             );
         }
-        let mut label = page.map_or_else(String::new, |preview| {
-            format!("第 {} 页", preview.pages.len())
-        });
+        let mut label = if let Some(total) = cached {
+            let current = result.page_index + 1;
+            let label = format!("第 {current} / {total} 页");
+            if label.width() <= usize::from(left.width) {
+                label
+            } else {
+                format!("{current}/{total}")
+            }
+        } else {
+            page.map_or_else(String::new, |preview| {
+                format!("第 {} 页", preview.pages.len())
+            })
+        };
         if result.truncated {
             if !label.is_empty() {
                 label.push_str(" · ");
@@ -604,15 +628,14 @@ fn draw_results(
     }
 
     let transaction_ready = ready && view.connected;
+    let edit_ready = transaction_ready && !view.applied_edits();
     let result = view.shown_result_mut();
+    result.cursor.cell_width = 0;
     let pending = result
         .receipt
         .as_ref()
         .is_some_and(|receipt| receipt.state == ReceiptState::Pending);
     if let Some(error) = &result.error {
-        if body.is_empty() {
-            return;
-        }
         let (error_area, partial) = if !result.grid.rows.is_empty() && body.height >= 5 {
             let [error, grid] =
                 Layout::vertical([Constraint::Length(3), Constraint::Min(2)]).areas(body);
@@ -645,14 +668,7 @@ fn draw_results(
         if pending {
             draw_transaction_actions(frame, remaining, transaction_ready, hits);
         }
-        draw_grid(
-            frame,
-            &result.grid,
-            &mut result.cursor,
-            partial,
-            focused,
-            hits,
-        );
+        draw_grid(frame, result, partial, focused, hits);
     } else if let Some(receipt) = &result.receipt {
         let summary = match receipt.state {
             ReceiptState::Complete => "执行成功",
@@ -688,14 +704,7 @@ fn draw_results(
     } else if result.grid.rows.is_empty() {
         let [header, empty] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(body);
-        draw_grid(
-            frame,
-            &result.grid,
-            &mut result.cursor,
-            header,
-            focused,
-            hits,
-        );
+        draw_grid(frame, result, header, focused, hits);
         let message = if result_ready {
             "没有匹配的数据"
         } else {
@@ -703,13 +712,26 @@ fn draw_results(
         };
         frame.render_widget(Line::styled(message, Style::default().fg(DIM)), empty);
     } else if result_ready
+        && result.edits.target.is_none()
         && result.grid.columns.len() == 1
         && result.grid.rows.len() == 1
+        && result.pages.is_none()
         && !result.truncated
     {
-        draw_scalar(frame, &result.grid, body, focused, hits);
+        draw_scalar(frame, result, body, focused, hits);
     } else {
-        draw_grid(frame, &result.grid, &mut result.cursor, body, focused, hits);
+        draw_grid(frame, result, body, focused, hits);
+    }
+    if edit_status {
+        draw_edit_status(
+            frame,
+            result,
+            cell_status,
+            transaction_ready && result_ready,
+            edit_ready && result_ready,
+            ready && result_ready,
+            hits,
+        );
     }
 }
 
@@ -781,10 +803,131 @@ fn draw_transaction_actions(frame: &mut Frame, area: Rect, ready: bool, hits: &m
     );
 }
 
-fn draw_scalar(frame: &mut Frame, grid: &Grid, area: Rect, focused: bool, hits: &mut Hits) {
+fn draw_edit_status(
+    frame: &mut Frame,
+    result: &QueryResult,
+    area: Rect,
+    online: bool,
+    can_edit: bool,
+    local: bool,
+    hits: &mut Hits,
+) {
+    let mut status = area;
+    if let Some(editor) = &result.edits.inline {
+        status = button_right(
+            frame,
+            status,
+            "存入 Enter",
+            true,
+            true,
+            Click::SaveCell,
+            hits,
+        );
+        if editor.nullable {
+            status = button_right(
+                frame,
+                status,
+                "NULL",
+                true,
+                editor.null,
+                Click::EditNull,
+                hits,
+            );
+        }
+        let label = if editor.error.is_empty() {
+            "Esc 取消"
+        } else {
+            &editor.error
+        };
+        frame.render_widget(
+            Line::styled(
+                query::preview(label, usize::from(status.width)),
+                Style::default().fg(AMBER),
+            ),
+            status,
+        );
+        return;
+    }
+    let drafts = result.edits.drafts.len();
+    let applied = result.edits.applied.len();
+    if applied > 0 {
+        status = button_right(frame, status, "回滚", online, false, Click::Rollback, hits);
+        status = button_right(frame, status, "提交", online, true, Click::Commit, hits);
+    } else if drafts > 0 {
+        let save_available = can_edit && result.edits.can_save();
+        status = button_right(
+            frame,
+            status,
+            "放弃",
+            local,
+            false,
+            Click::DiscardEdits,
+            hits,
+        );
+        if save_available {
+            status = button_right(frame, status, "保存", true, true, Click::SaveEdits, hits);
+        }
+        if local && (!save_available || status.width >= 30) {
+            status = button_right(
+                frame,
+                status,
+                "查看改动",
+                true,
+                !save_available,
+                Click::ReviewEdits,
+                hits,
+            );
+        }
+    } else if result.cursor.cell_width > 0
+        && result.grid.rows.get(result.cursor.row).is_some_and(|row| {
+            result
+                .edits
+                .editable_column(row, result.cursor.col)
+                .is_some()
+        })
+    {
+        status = button_right(
+            frame,
+            status,
+            "编辑 E",
+            can_edit,
+            false,
+            Click::EditCell,
+            hits,
+        );
+    }
+
+    let label = if applied > 0 && result.edits.status.width() > usize::from(status.width) {
+        format!("{applied} 待提交")
+    } else if !result.edits.status.is_empty() {
+        query::safe_text(&result.edits.status, false)
+    } else if drafts > 0 {
+        format!("{drafts} 待保存")
+    } else if applied > 0 {
+        format!("{applied} 待提交")
+    } else {
+        String::new()
+    };
+    frame.render_widget(
+        Line::styled(
+            query::preview(&label, usize::from(status.width)),
+            PENDING_CELL,
+        ),
+        status,
+    );
+}
+
+fn draw_scalar(
+    frame: &mut Frame,
+    result: &mut QueryResult,
+    area: Rect,
+    focused: bool,
+    hits: &mut Hits,
+) {
     if area.is_empty() {
         return;
     }
+    let grid = &result.grid;
     let value = grid.rows[0]
         .first()
         .and_then(Option::as_deref)
@@ -816,6 +959,7 @@ fn draw_scalar(frame: &mut Frame, grid: &Grid, area: Rect, focused: bool, hits: 
         area,
     );
     if area.height >= 2 {
+        result.cursor.cell_width = usize::from(value_width);
         hits.push((
             Rect::new(area.x + field_width + 1, area.y + 1, value_width, 1),
             Click::Detail(0, 0),
@@ -825,12 +969,14 @@ fn draw_scalar(frame: &mut Frame, grid: &Grid, area: Rect, focused: bool, hits: 
 
 fn draw_grid(
     frame: &mut Frame,
-    grid: &Grid,
-    cursor: &mut crate::app::Cursor,
+    result: &mut QueryResult,
     area: Rect,
     focused: bool,
     hits: &mut Hits,
 ) {
+    let grid = &result.grid;
+    let cursor = &mut result.cursor;
+    let edits = &mut result.edits;
     if grid.columns.is_empty() || area.is_empty() {
         return;
     }
@@ -850,10 +996,28 @@ fn draw_grid(
             heading.width().max(width).clamp(4, 26) as u16
         })
         .collect::<Vec<_>>();
+    let overflow = widths.iter().copied().map(usize::from).sum::<usize>() + widths.len() - 1
+        > usize::from(area.width);
+    let [area, scrollbar] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(u16::from(overflow && area.width >= 3 && area.height >= 2)),
+    ])
+    .areas(area);
+    let mut remaining = area.width;
+    let fitting = widths
+        .iter()
+        .rev()
+        .take_while(|&&width| {
+            let fits = width <= remaining;
+            remaining = remaining.saturating_sub(width + 1);
+            fits
+        })
+        .count();
+    let max_left = widths.len() - fitting.max(1);
     cursor.row = cursor.row.min(grid.rows.len().saturating_sub(1));
     cursor.col = cursor.col.min(grid.columns.len() - 1);
     cursor.height = usize::from(area.height.saturating_sub(1)).max(1);
-    cursor.left = cursor.left.min(cursor.col);
+    cursor.left = cursor.left.min(cursor.col).min(max_left);
     let count = loop {
         let count = column_layout(&widths[cursor.left..], area.width).len();
         if cursor.left + count > cursor.col || cursor.left >= cursor.col {
@@ -870,6 +1034,7 @@ fn draw_grid(
         .skip(cursor.left)
         .zip(&layout)
         .map(|(name, width)| Cell::from(query::preview(name, usize::from(*width))));
+    let mut inline_area = Rect::default();
     let rows = grid
         .rows
         .iter()
@@ -884,8 +1049,16 @@ fn draw_grid(
                 .enumerate()
                 .map(|(index, width)| {
                     let column = cursor.left + index;
-                    let value = values.get(column).and_then(Option::as_deref);
-                    let style = if cursor.row == row && cursor.col == column && focused {
+                    let (value, pending) = edits.value(values, column);
+                    let selected = cursor.row == row && cursor.col == column;
+                    let value_width = width.saturating_sub(u16::from(pending));
+                    let style = if pending {
+                        if selected && focused {
+                            SELECTED_PENDING_CELL
+                        } else {
+                            PENDING_CELL
+                        }
+                    } else if selected && focused {
                         SELECTED
                     } else if value.is_none() {
                         Style::default().fg(DIM).add_modifier(Modifier::ITALIC)
@@ -894,10 +1067,24 @@ fn draw_grid(
                     };
                     if y < area.bottom() {
                         hits.push((Rect::new(x, y, *width, 1), Click::Detail(row, column)));
+                        if selected {
+                            cursor.cell_width = usize::from(value_width);
+                        }
+                        if edits
+                            .inline
+                            .as_ref()
+                            .is_some_and(|editor| editor.row == row && editor.col == column)
+                        {
+                            inline_area = Rect::new(x + u16::from(pending), y, value_width, 1);
+                        }
                     }
                     x += width + 1;
-                    Cell::from(query::preview(value.unwrap_or("NULL"), usize::from(*width)))
-                        .style(style)
+                    let value = query::preview(value.unwrap_or("NULL"), usize::from(value_width));
+                    if pending {
+                        Cell::from(format!("*{value}")).style(style)
+                    } else {
+                        Cell::from(value).style(style)
+                    }
                 })
                 .collect::<Vec<_>>();
             let style = if row % 2 == 1 {
@@ -914,6 +1101,58 @@ fn draw_grid(
             .column_spacing(1),
         area,
     );
+    if let Some(editor) = &mut edits.inline
+        && !inline_area.is_empty()
+    {
+        draw_cell_input(frame, editor, inline_area);
+    }
+    if !scrollbar.is_empty() {
+        draw_horizontal_scrollbar(frame, scrollbar, cursor, max_left, widths.len(), hits);
+    }
+}
+
+fn draw_horizontal_scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    cursor: &crate::app::Cursor,
+    max_left: usize,
+    column_count: usize,
+    hits: &mut Hits,
+) {
+    let track = usize::from(area.width - 2);
+    let thumb = (track * cursor.columns / column_count).clamp(1, track);
+    let travel = track - thumb;
+    let start = cursor.left * travel / max_left.max(1);
+    let mut spans = vec![Span::styled("◀", Style::default().fg(DIM))];
+    hits.push((
+        Rect::new(area.x, area.y, 1, 1),
+        Click::ScrollColumn(cursor.left.saturating_sub(1)),
+    ));
+    for position in 0..track {
+        let in_thumb = (start..start + thumb).contains(&position);
+        let col = if in_thumb {
+            cursor.left
+        } else {
+            let position = position.saturating_sub(thumb / 2).min(travel);
+            (position * max_left + travel / 2) / travel.max(1)
+        };
+        let (symbol, color) = if in_thumb {
+            ("━", ACCENT)
+        } else {
+            ("─", DIM)
+        };
+        spans.push(Span::styled(symbol, Style::default().fg(color)));
+        hits.push((
+            Rect::new(area.x + 1 + position as u16, area.y, 1, 1),
+            Click::ScrollColumn(col),
+        ));
+    }
+    spans.push(Span::styled("▶", Style::default().fg(DIM)));
+    hits.push((
+        Rect::new(area.right() - 1, area.y, 1, 1),
+        Click::ScrollColumn((cursor.left + 1).min(max_left)),
+    ));
+    frame.render_widget(Line::from(spans), area);
 }
 
 fn column_layout(widths: &[u16], width: u16) -> Vec<u16> {
@@ -940,6 +1179,35 @@ fn render_modal(frame: &mut Frame, app: &App, modal: &mut Modal, hits: &mut Hits
             left,
         } => draw_structure(frame, object, data, *scroll, *left, hits),
         Modal::Detail(detail) => draw_detail(frame, detail, hits),
+        Modal::CellEditor(editor) => draw_cell_editor(frame, editor, hits),
+        Modal::ReviewEdits { confirm, scroll } => {
+            if let Some(view) = app.view() {
+                draw_edit_review(
+                    frame,
+                    view.shown_result(),
+                    *confirm,
+                    scroll,
+                    view.connected && !app.busy() && !view.applied_edits(),
+                    hits,
+                );
+            }
+        }
+        Modal::EditConflict(conflict) => {
+            let result = app.view().map(View::shown_result);
+            draw_edit_conflict(frame, result, conflict, hits);
+        }
+        Modal::ConfirmEditCommit => {
+            let area = dialog(frame, 58, 8, "提交事务", hits);
+            let [description, actions] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+            frame.render_widget(
+                Paragraph::new("提交会保存单元格修改，以及当前连接事务内的其他修改。")
+                    .wrap(Wrap { trim: false }),
+                description,
+            );
+            let left = button_right(frame, actions, "提交", true, true, Click::Commit, hits);
+            button_right(frame, left, "取消", true, false, Click::Close, hits);
+        }
         Modal::Manage(selected) => {
             let area = dialog(frame, 46, 8, "连接管理", hits);
             for (index, label) in app.manage_items().into_iter().enumerate() {
@@ -1006,7 +1274,7 @@ fn render_modal(frame: &mut Frame, app: &App, modal: &mut Modal, hits: &mut Hits
         Modal::Help => {
             let area = dialog(frame, 72, 18, "快捷键", hits);
             frame.render_widget(Paragraph::new(
-                "Tab / Shift+Tab 切换区域\nF2 新建 · F3 编辑 · F4 连接 · F12 连接管理\nF5 执行 MySQL 脚本/选区或 Redis 命令 · Esc 停止等待\nShift+F5 执行当前 SQL · Ctrl+PgUp/PgDn 切换结果页签\nCtrl+T 切换 MySQL 自动提交\nCtrl+Space 补全 · ↑↓ 选择 · Enter/Tab 插入\nF6 切换行数上限 · F7 切换超时\nF8 表结构 · F9 下一页 · Shift+F9 上一页\nF11 刷新 MySQL 对象 · Ctrl+L 浏览 Redis 键\n方向键移动 · PgUp/PgDn 翻屏 · Enter 单元格详情\nCtrl+B 切换侧栏 · F10 退出")
+                "Tab / Shift+Tab 切换区域\nF2 新建 · F3 编辑 · F4 连接 · F12 连接管理\nF5 执行 MySQL 脚本/选区或 Redis 命令 · Esc 停止等待\nShift+F5 执行当前 SQL · Ctrl+PgUp/PgDn 切换结果页签\nCtrl+T 切换 MySQL 自动提交\nCtrl+Space 补全 · ↑↓ 选择 · Enter/Tab 插入\nF6 切换行数上限 · F7 切换超时\nF8 表结构 · F9 下一页 · Shift+F9 上一页\nF11 刷新 MySQL 对象 · Ctrl+L 浏览 Redis 键\n方向键移动 · PgUp/PgDn 翻屏 · Enter 打开单元格\nE 编辑单元格 · Ctrl+S 查看待保存的修改\nCtrl+B 切换侧栏 · F10 退出")
                 .wrap(Wrap { trim: false }), area);
         }
     }
@@ -1253,28 +1521,31 @@ fn meta_table(
 
 fn draw_detail(frame: &mut Frame, detail: &mut Detail, hits: &mut Hits) {
     let area = dialog(frame, 94, 26, &query::safe_text(&detail.title, false), hits);
+    let separate_edit = detail.edit.is_some() && detail.json.is_some() && area.width < 29;
     let [buttons, body] = Layout::vertical([
-        Constraint::Length(u16::from(detail.json.is_some())),
+        Constraint::Length(
+            u16::from(detail.json.is_some() || detail.edit.is_some()) + u16::from(separate_edit),
+        ),
         Constraint::Min(1),
     ])
     .areas(area);
+    let mut buttons_left = line_area(buttons, 0);
     if detail.json.is_some() {
-        let right = button(
+        buttons_left = draw_json_actions(frame, buttons_left, detail.formatted, hits);
+    }
+    if let Some((row, col)) = detail.edit {
+        let actions = if separate_edit {
+            line_area(buttons, 1)
+        } else {
+            buttons_left
+        };
+        button_right(
             frame,
-            buttons,
-            "格式化 JSON",
+            actions,
+            "编辑",
             true,
-            detail.formatted,
-            Click::Format,
-            hits,
-        );
-        button(
-            frame,
-            right,
-            "原始内容",
-            true,
-            !detail.formatted,
-            Click::Raw,
+            false,
+            Click::EditDetail(row, col),
             hits,
         );
     }
@@ -1308,6 +1579,281 @@ fn draw_detail(frame: &mut Frame, detail: &mut Detail, hits: &mut Hits) {
             .scroll((detail.scroll, 0)),
         body,
     );
+}
+
+fn draw_json_actions(frame: &mut Frame, area: Rect, formatted: bool, hits: &mut Hits) -> Rect {
+    let right = button(frame, area, "格式化", true, formatted, Click::Format, hits);
+    button(frame, right, "原始内容", true, !formatted, Click::Raw, hits)
+}
+
+fn draw_cell_editor(frame: &mut Frame, editor: &mut CellEditor, hits: &mut Hits) {
+    let area = dialog(frame, 94, 26, &query::safe_text(&editor.title, false), hits);
+    let [controls, body, error, actions] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let kind = if editor.kind.eq_ignore_ascii_case("json") {
+        draw_json_actions(frame, controls, editor.formatted, hits)
+    } else {
+        controls
+    };
+    frame.render_widget(
+        Line::styled(
+            query::preview(&editor.kind, usize::from(kind.width)),
+            Style::default().fg(DIM),
+        ),
+        kind,
+    );
+    draw_cell_input(frame, editor, body);
+    frame.render_widget(
+        Line::styled(
+            query::preview(&editor.error, usize::from(error.width)),
+            Style::default().fg(Color::Red),
+        ),
+        error,
+    );
+    let left = button_right(
+        frame,
+        actions,
+        "存入 Ctrl+S",
+        true,
+        true,
+        Click::SaveCell,
+        hits,
+    );
+    if editor.nullable {
+        button(
+            frame,
+            left,
+            "NULL",
+            true,
+            editor.null,
+            Click::EditNull,
+            hits,
+        );
+    }
+}
+
+fn draw_cell_input(frame: &mut Frame, editor: &mut CellEditor, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let style = Style::default().fg(Color::White).bg(INPUT_BACKGROUND);
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::default().style(style), area);
+    if editor.null {
+        frame.render_widget(Line::styled("NULL", PENDING_CELL), line_area(area, 0));
+    } else {
+        editor.input.set_style(style);
+        editor
+            .input
+            .set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
+        frame.render_widget(&editor.input, area);
+    }
+}
+
+fn draw_edit_review(
+    frame: &mut Frame,
+    result: &QueryResult,
+    confirm: bool,
+    scroll: &mut usize,
+    can_write: bool,
+    hits: &mut Hits,
+) {
+    let title = if confirm {
+        "确认保存修改"
+    } else {
+        "检查待保存的修改"
+    };
+    let area = dialog(frame, 94, 26, title, hits);
+    let [summary, entries, actions] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let count = result.edits.drafts.len();
+    let page_size = usize::from(entries.height / 3).max(1);
+    *scroll = (*scroll).min(count.saturating_sub(page_size));
+    let range = if count > page_size {
+        format!(
+            "{}–{} / {count} · ↑↓ 浏览",
+            *scroll + 1,
+            *scroll + page_size
+        )
+    } else {
+        format!("{count} 项修改")
+    };
+    frame.render_widget(
+        Line::raw(query::preview(&range, usize::from(summary.width))),
+        summary,
+    );
+    for (index, change) in result
+        .edits
+        .drafts
+        .iter()
+        .skip(*scroll)
+        .take(page_size)
+        .enumerate()
+    {
+        let row = (index * 3) as u16;
+        let field = result.edits.target.as_ref().map_or_else(
+            || format!("第 {} 列", change.column + 1),
+            |target| edit_field(target, &change.key, change.column),
+        );
+        let heading = button_right(
+            frame,
+            line_area(entries, row),
+            &format!("{} 全文", index + 1),
+            true,
+            false,
+            Click::ViewEditChange(*scroll + index),
+            hits,
+        );
+        frame.render_widget(
+            Line::styled(
+                query::preview(&field, usize::from(heading.width)),
+                Style::default().fg(ACCENT),
+            ),
+            heading,
+        );
+        let width = usize::from(entries.width);
+        frame.render_widget(
+            Line::styled(
+                edit_value_preview("原值 ", change.before.as_deref(), width),
+                Style::default().fg(DIM),
+            ),
+            line_area(entries, row + 1),
+        );
+        frame.render_widget(
+            Line::styled(
+                edit_value_preview("新值 ", change.after.as_deref(), width),
+                PENDING_CELL,
+            ),
+            line_area(entries, row + 2),
+        );
+    }
+    let (label, action) = if confirm {
+        ("确认写入", Click::ConfirmEdits)
+    } else {
+        ("保存", Click::SaveEdits)
+    };
+    let left = button_right(
+        frame,
+        actions,
+        label,
+        can_write && result.edits.can_save(),
+        true,
+        action,
+        hits,
+    );
+    button_right(frame, left, "取消", true, false, Click::Close, hits);
+}
+
+fn edit_field(target: &EditTarget, key: &Row, column: usize) -> String {
+    let mut label = target.object.label();
+    if let Some(column) = target.columns.get(column).and_then(Option::as_ref) {
+        label.push('.');
+        label.push_str(&column.name);
+    }
+    for (column, value) in target.key_columns.iter().zip(key) {
+        label.push_str(" · ");
+        label.push_str(&column.name);
+        label.push('=');
+        label.push_str(&query::preview(value.as_deref().unwrap_or("NULL"), 14));
+    }
+    label
+}
+
+fn edit_value_preview(label: &str, value: Option<&str>, width: usize) -> String {
+    let width = width.saturating_sub(label.width());
+    let preview = if let Some(text) = value {
+        let byte_end = text
+            .char_indices()
+            .nth(width * 4 + 32)
+            .map_or(text.len(), |(index, _)| index);
+        query::preview(&format!("{:?}", &text[..byte_end]), width)
+    } else {
+        query::preview("NULL", width)
+    };
+    format!("{label}{preview}")
+}
+
+fn draw_edit_conflict(
+    frame: &mut Frame,
+    result: Option<&QueryResult>,
+    conflict: &EditConflict,
+    hits: &mut Hits,
+) {
+    let area = dialog(frame, 94, 26, "单元格已在数据库中更改", hits);
+    let [heading, original, current, mine, actions] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Fill(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let change = &conflict.change;
+    if let Some(result) = result
+        && let Some(target) = &result.edits.target
+    {
+        let field = edit_field(target, &change.key, change.column);
+        frame.render_widget(
+            Line::styled(
+                query::preview(&field, usize::from(heading.width)),
+                Style::default().fg(ACCENT),
+            ),
+            heading,
+        );
+    }
+    let current_value = match conflict.current.as_ref() {
+        Some(value) => value.as_deref().unwrap_or("NULL"),
+        None => "行已删除",
+    };
+    for (area, label, value, style) in [
+        (
+            original,
+            "原值",
+            change.before.as_deref().unwrap_or("NULL"),
+            Style::default(),
+        ),
+        (
+            current,
+            "数据库当前值",
+            current_value,
+            Style::default().fg(Color::Red),
+        ),
+        (
+            mine,
+            "我的修改",
+            change.after.as_deref().unwrap_or("NULL"),
+            PENDING_CELL,
+        ),
+    ] {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::styled(label, style.add_modifier(Modifier::BOLD)),
+                Line::raw(query::safe_text(value, false)),
+            ])
+            .wrap(Wrap { trim: false }),
+            area,
+        );
+    }
+    if conflict.current.is_some() {
+        button_right(
+            frame,
+            actions,
+            "使用当前值重试",
+            true,
+            true,
+            Click::UseCurrentValue,
+            hits,
+        );
+    }
 }
 
 fn json_line(text: &str) -> Line<'_> {
@@ -1454,6 +2000,7 @@ fn button_right(
 mod editor_tests {
     use super::*;
     use dbstride::config::{Config, Profile};
+    use dbstride::db::Grid;
     use ratatui::{Terminal, backend::TestBackend};
 
     fn test_app() -> App {
@@ -1560,6 +2107,199 @@ mod editor_tests {
         assert!(app.modal.is_none());
         assert!(!app.busy());
         assert!(!app.view().unwrap().autocommit);
+    }
+
+    #[test]
+    fn horizontal_scrollbar_moves_all_columns() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let mut app = test_app();
+        app.view_mut().unwrap().result.grid = Grid {
+            columns: (0..20).map(|index| format!("column_{index:02}")).collect(),
+            rows: vec![vec![Some("value".into()); 20]],
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let shown = screen(&terminal);
+        assert!(shown.contains("◀") && shown.contains("▶"));
+        assert!(shown.contains("column_00") && !shown.contains("column_19"));
+        let track_end = app
+            .hits
+            .iter()
+            .filter_map(|(rect, action)| match action {
+                Click::ScrollColumn(column) => Some((column, rect)),
+                _ => None,
+            })
+            .max_by_key(|(column, _)| **column)
+            .unwrap()
+            .1;
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: track_end.x,
+            row: track_end.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let shown = screen(&terminal);
+        assert!(shown.contains("column_19") && !shown.contains("column_00"));
+    }
+
+    #[test]
+    fn selected_pending_cell_stays_amber_and_status_actions_fit() {
+        use dbstride::db::{CellChange, EditColumn};
+
+        let mut app = test_app();
+        app.focus = Focus::Results;
+        let view = app.view_mut().unwrap();
+        view.connected = true;
+        view.result.grid = Grid {
+            columns: vec!["id".into(), "payload".into()],
+            rows: vec![vec![Some("1".into()), Some("old".into())]],
+        };
+        view.result.cursor.col = 1;
+        view.result.edits.target = Some(Box::new(EditTarget {
+            object: Object {
+                schema: "example".into(),
+                name: "items".into(),
+                view: false,
+            },
+            keys: vec![0],
+            key_columns: vec![EditColumn {
+                name: "id".into(),
+                kind: "int".into(),
+                nullable: false,
+            }],
+            columns: vec![
+                None,
+                Some(EditColumn {
+                    name: "payload".into(),
+                    kind: "varchar".into(),
+                    nullable: true,
+                }),
+            ],
+        }));
+        view.result.edits.drafts.push(CellChange {
+            key: vec![Some("1".into())],
+            column: 1,
+            before: Some("old".into()),
+            after: Some("new".into()),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(37, 20)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+
+        let shown = screen(&terminal);
+        assert!(shown.contains("*new") && shown.contains("待保存"));
+        let cell = app
+            .hits
+            .iter()
+            .find_map(|(rect, click)| matches!(click, Click::Detail(0, 1)).then_some(*rect))
+            .unwrap();
+        assert_eq!(terminal.backend().buffer()[(cell.x, cell.y)].bg, AMBER);
+        assert_eq!(app.view().unwrap().result.cursor.cell_width, 6);
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Click::SaveEdits))
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Click::DiscardEdits))
+        );
+
+        app.view_mut().unwrap().connected = false;
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Click::ReviewEdits))
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Click::DiscardEdits))
+        );
+        assert!(
+            !app.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Click::SaveEdits))
+        );
+        app.view_mut().unwrap().result.truncated = true;
+        let mut compact = Terminal::new(TestBackend::new(32, 12)).unwrap();
+        compact.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Click::DiscardEdits))
+        );
+
+        app.view_mut().unwrap().connected = true;
+        let result = &mut app.view_mut().unwrap().result;
+        result.edits.applied = std::mem::take(&mut result.edits.drafts);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("待提交"));
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Click::Commit))
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Click::Rollback))
+        );
+    }
+
+    #[test]
+    fn unwriteable_draft_stays_reviewable_and_distinguishes_null_from_text() {
+        use dbstride::db::CellChange;
+
+        let mut app = test_app();
+        app.focus = Focus::Results;
+        let view = app.view_mut().unwrap();
+        view.connected = true;
+        view.result.edits.drafts.push(CellChange {
+            key: vec![Some("1".into())],
+            column: 1,
+            before: None,
+            after: Some("NULL".into()),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(37, 20)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, click)| matches!(click, Click::ReviewEdits))
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, click)| matches!(click, Click::DiscardEdits))
+        );
+        assert!(
+            !app.hits
+                .iter()
+                .any(|(_, click)| matches!(click, Click::SaveEdits))
+        );
+
+        app.modal = Some(Modal::ReviewEdits {
+            confirm: true,
+            scroll: 0,
+        });
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let shown = screen(&terminal);
+        assert!(shown.contains("原值 NULL"));
+        assert!(shown.contains("新值 \"NULL\""));
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, click)| matches!(click, Click::ViewEditChange(0)))
+        );
+        assert!(
+            !app.hits
+                .iter()
+                .any(|(_, click)| matches!(click, Click::ConfirmEdits))
+        );
     }
 
     #[test]

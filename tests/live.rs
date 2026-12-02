@@ -1,8 +1,12 @@
 //! Optional tests against disposable local database instances.
 use dbstride::{
     config::{Driver, Password, Profile},
-    db::{Action, Failure, Grid, Object, Outcome, TransactionAction, Update, Worker},
+    db::{
+        Action, CellChange, EditResult, Failure, Grid, Object, Outcome, TransactionAction, Update,
+        Worker,
+    },
 };
+use mysql_async::{Conn, OptsBuilder, SslOpts, prelude::Queryable};
 use std::{env, time::Duration};
 
 type Reply = (Result<Outcome, Failure>, Grid, bool);
@@ -46,12 +50,366 @@ fn success(reply: Reply) -> (Outcome, Grid) {
     (reply.0.unwrap_or_else(|error| panic!("{error}")), reply.1)
 }
 
+fn edited_values(outcome: Outcome) -> Vec<Option<String>> {
+    let Some(EditResult::Edited(values)) = outcome.edit_result.map(|result| *result) else {
+        panic!("expected successful edit");
+    };
+    values
+}
+
+fn mysql_text_protocol(profile: &Profile, password: &str, statement: String) {
+    let ssl = profile
+        .ca_file
+        .as_ref()
+        .map(|path| SslOpts::default().with_root_certs(vec![path.clone().into()]));
+    let options = OptsBuilder::default()
+        .ip_or_hostname(profile.host())
+        .tcp_port(profile.port())
+        .prefer_socket(false)
+        .db_name(Some(profile.database.clone()))
+        .user(Some(profile.username.clone()))
+        .pass(Some(password))
+        .ssl_opts(ssl);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut conn = Conn::new(options).await.unwrap();
+        conn.query_drop(statement).await.unwrap();
+        conn.disconnect().await.unwrap();
+    });
+}
+
 #[test]
 #[ignore = "requires disposable MySQL and DBSTRIDE_TEST_MYSQL_* environment variables"]
-fn mysql_live() {
+fn mysql_grid_edits() {
+    let (profile, password) = mysql_profile("edit-mysql");
+    let observer = Profile {
+        name: "edit-observer".into(),
+        ..profile.clone()
+    };
+    let mut worker = Worker::new().unwrap();
+    for connection in [&profile, &observer] {
+        success(run(
+            &mut worker,
+            connection,
+            Some(&password),
+            Action::Connect,
+            20,
+            5,
+        ));
+    }
+    let sql = |worker: &mut Worker, profile: &Profile, sql: String| {
+        success(run(worker, profile, None, Action::Sql(sql), 20, 5))
+    };
+    let transaction = |worker: &mut Worker, profile: &Profile, action| {
+        success(run(
+            worker,
+            profile,
+            None,
+            Action::Transaction(action),
+            20,
+            5,
+        ))
+    };
+    transaction(
+        &mut worker,
+        &observer,
+        TransactionAction::SetAutocommit(true),
+    );
+    let table = format!("dbstride_edit_{}", uuid::Uuid::new_v4().simple());
+    sql(
+        &mut worker,
+        &observer,
+        format!(
+            "CREATE TABLE {table} (id BIGINT UNSIGNED PRIMARY KEY, label VARCHAR(12), payload JSON, raw VARBINARY(4), materialized INT GENERATED ALWAYS AS (1)) ENGINE=InnoDB"
+        ),
+    );
+    sql(
+        &mut worker,
+        &observer,
+        format!(
+            "INSERT INTO {table} (id,label,payload) VALUES (18446744073709551614,'near',NULL),(18446744073709551615,'Case',NULL)"
+        ),
+    );
+
+    let (result, grid) = sql(
+        &mut worker,
+        &profile,
+        format!(
+            "SELECT t.label AS display, t.id, t.payload, t.raw, t.materialized FROM {table} AS t WHERE t.id > 1 ORDER BY t.id"
+        ),
+    );
+    let target = *result.edit_target.unwrap();
+    assert_eq!(
+        sql(&mut worker, &profile, "SELECT FOUND_ROWS()".into())
+            .1
+            .rows[0][0]
+            .as_deref(),
+        Some("2")
+    );
+    let (limited, grid_limited) = sql(
+        &mut worker,
+        &profile,
+        format!("SELECT SQL_CALC_FOUND_ROWS id, label FROM {table} ORDER BY id LIMIT 1"),
+    );
+    assert!(limited.edit_target.is_none());
+    assert_eq!(grid_limited.rows.len(), 1);
+    let (uses_found_rows, grid_found_rows) = sql(
+        &mut worker,
+        &profile,
+        format!("SELECT id, label FROM {table} WHERE FOUND_ROWS() = 2 ORDER BY id"),
+    );
+    assert!(uses_found_rows.edit_target.is_none());
+    assert_eq!(grid_found_rows.rows.len(), 2);
+    assert_eq!(target.keys, [1]);
+    assert_eq!(target.columns[0].as_ref().unwrap().name, "label");
+    assert!(target.columns[1].is_none());
+    assert!(target.columns[3].is_none());
+    assert!(target.columns[4].is_none());
+    for statement in [
+        format!("SELECT label FROM {table}"),
+        format!("SELECT id, UPPER(label) FROM {table}"),
+        format!("SELECT t.id, t.label FROM {table} t JOIN {table} u ON t.id=u.id"),
+        format!("SELECT DISTINCT id, label FROM {table}"),
+    ] {
+        assert!(
+            sql(&mut worker, &profile, statement)
+                .0
+                .edit_target
+                .is_none()
+        );
+    }
+    sql(&mut worker, &profile, "BEGIN".into());
+    sql(
+        &mut worker,
+        &profile,
+        format!("INSERT INTO {table} (id) VALUES (7)"),
+    );
+    let (uses_row_count, grid_row_count) = sql(
+        &mut worker,
+        &profile,
+        format!("SELECT id, label FROM {table} WHERE id = 7 AND ROW_COUNT() = 1"),
+    );
+    assert!(uses_row_count.edit_target.is_none());
+    assert_eq!(grid_row_count.rows.len(), 1);
+
+    let change = |row: usize, column: usize, after: Option<&str>| CellChange {
+        key: vec![grid.rows[row][1].clone()],
+        column,
+        before: grid.rows[row][column].clone(),
+        after: after.map(str::to_owned),
+    };
+    let edit = |worker: &mut Worker, changes| {
+        run(
+            worker,
+            &profile,
+            None,
+            Action::EditCells(target.clone(), changes),
+            20,
+            5,
+        )
+    };
+    sql(
+        &mut worker,
+        &observer,
+        format!("UPDATE {table} SET label='case' WHERE id=18446744073709551615"),
+    );
+    let (conflict, _) = success(edit(
+        &mut worker,
+        vec![change(0, 0, Some("first")), change(1, 0, Some("second"))],
+    ));
+    let Some(EditResult::Conflict(details)) = conflict.edit_result.map(|result| *result) else {
+        panic!("expected edit conflict");
+    };
+    assert_eq!(details.current, Some(Some("case".into())));
+    assert_eq!(conflict.transaction, Some(true));
+    let labels = |worker: &mut Worker, profile: &Profile| {
+        sql(
+            worker,
+            profile,
+            format!("SELECT id,label FROM {table} ORDER BY id"),
+        )
+        .1
+        .rows
+    };
+    let inside = labels(&mut worker, &profile);
+    assert_eq!(inside[0][0].as_deref(), Some("7"));
+    assert_eq!(inside[1][1].as_deref(), Some("near"));
+    assert_eq!(labels(&mut worker, &observer).len(), 2);
+
+    let failed = edit(
+        &mut worker,
+        vec![
+            change(0, 0, Some("first")),
+            change(0, 2, Some("invalid json")),
+        ],
+    );
+    assert!(failed.2);
+    assert!(failed.0.is_err());
+    assert_eq!(labels(&mut worker, &profile)[1][1].as_deref(), Some("near"));
+    let invalid_label = CellChange {
+        before: Some("case".into()),
+        ..change(1, 0, Some("too long for the column"))
+    };
+    let failed = edit(
+        &mut worker,
+        vec![change(0, 0, Some("first")), invalid_label],
+    );
+    assert!(failed.2);
+    assert!(failed.0.is_err());
+    let inside = labels(&mut worker, &profile);
+    assert_eq!(inside[0][0].as_deref(), Some("7"));
+    assert_eq!(inside[1][1].as_deref(), Some("near"));
+
+    let (updated, _) = success(edit(
+        &mut worker,
+        vec![change(0, 0, None), change(0, 2, Some(r#"{"n": 1}"#))],
+    ));
+    assert_eq!(updated.affected_rows, Some(1));
+    assert_eq!(updated.transaction, Some(true));
+    assert_eq!(edited_values(updated)[0], None);
+    assert_eq!(labels(&mut worker, &profile)[1][1], None);
+    assert_eq!(
+        labels(&mut worker, &observer)[0][1].as_deref(),
+        Some("near")
+    );
+    transaction(&mut worker, &profile, TransactionAction::Rollback);
+    transaction(
+        &mut worker,
+        &profile,
+        TransactionAction::SetAutocommit(true),
+    );
+    let (updated, _) = success(edit(&mut worker, vec![change(0, 0, Some("committed"))]));
+    assert_eq!(updated.transaction, Some(false));
+    assert_eq!(
+        labels(&mut worker, &observer)[0][1].as_deref(),
+        Some("committed")
+    );
+
+    let trigger = format!("{table}_bu");
+    mysql_text_protocol(
+        &observer,
+        &password,
+        format!(
+            "CREATE TRIGGER {trigger} BEFORE UPDATE ON {table} FOR EACH ROW SET NEW.label=UPPER(NEW.label)"
+        ),
+    );
+    let (updated, _) = success(edit(
+        &mut worker,
+        vec![CellChange {
+            before: Some("committed".into()),
+            ..change(0, 0, Some("server"))
+        }],
+    ));
+    assert_eq!(edited_values(updated), [Some("SERVER".into())]);
+    mysql_text_protocol(&observer, &password, format!("DROP TRIGGER {trigger}"));
+    mysql_text_protocol(
+        &observer,
+        &password,
+        format!("CREATE TRIGGER {trigger} BEFORE UPDATE ON {table} FOR EACH ROW SET NEW.id=42"),
+    );
+    let failed = edit(
+        &mut worker,
+        vec![CellChange {
+            before: Some("SERVER".into()),
+            ..change(0, 0, Some("would-move"))
+        }],
+    );
+    assert!(failed.2);
+    assert!(failed.0.is_err());
+    assert_eq!(
+        labels(&mut worker, &observer)[0][0].as_deref(),
+        Some("18446744073709551614")
+    );
+
+    let composite = format!("{table}_pk");
+    sql(
+        &mut worker,
+        &observer,
+        format!(
+            "CREATE TABLE {composite} (tag VARCHAR(15), id BIGINT UNSIGNED, label VARCHAR(12), PRIMARY KEY (tag,id)) ENGINE=InnoDB"
+        ),
+    );
+    sql(
+        &mut worker,
+        &observer,
+        format!("INSERT INTO {composite} VALUES ('中文',18446744073709551615,'old')"),
+    );
+    let (preview, grid) = success(run(
+        &mut worker,
+        &profile,
+        None,
+        Action::Preview(
+            Object {
+                schema: profile.database.clone(),
+                name: composite.clone(),
+                view: false,
+            },
+            None,
+        ),
+        20,
+        5,
+    ));
+    let target = *preview.edit_target.unwrap();
+    assert_eq!(target.keys, [0, 1]);
+    let row = &grid.rows[0];
+    let change = CellChange {
+        key: vec![row[0].clone(), row[1].clone()],
+        column: 2,
+        before: row[2].clone(),
+        after: Some("new".into()),
+    };
+    let (updated, _) = success(run(
+        &mut worker,
+        &profile,
+        None,
+        Action::EditCells(target.clone(), vec![change.clone()]),
+        20,
+        5,
+    ));
+    assert_eq!(edited_values(updated), [Some("new".into())]);
+    sql(
+        &mut worker,
+        &observer,
+        format!("ALTER TABLE {composite} DROP PRIMARY KEY, ADD PRIMARY KEY (id,tag)"),
+    );
+    let stale = run(
+        &mut worker,
+        &profile,
+        None,
+        Action::EditCells(
+            target,
+            vec![CellChange {
+                before: Some("new".into()),
+                after: Some("stale".into()),
+                ..change
+            }],
+        ),
+        20,
+        5,
+    );
+    assert!(stale.2);
+    assert!(stale.0.err().unwrap().summary.contains("主键"));
+    assert_eq!(
+        sql(
+            &mut worker,
+            &observer,
+            format!("SELECT label FROM {composite}")
+        )
+        .1
+        .rows[0][0]
+            .as_deref(),
+        Some("new")
+    );
+    sql(
+        &mut worker,
+        &observer,
+        format!("DROP TABLE {table}, {composite}"),
+    );
+}
+
+fn mysql_profile(name: &str) -> (Profile, String) {
     let ca_file = env::var_os("DBSTRIDE_TEST_CA_FILE").map(Into::into);
     let profile = Profile {
-        name: "smoke-mysql".into(),
+        name: name.into(),
         database: env::var("DBSTRIDE_TEST_MYSQL_DATABASE").unwrap_or_else(|_| "app".into()),
         username: env::var("DBSTRIDE_TEST_MYSQL_USER").unwrap_or_else(|_| "root".into()),
         port: Some(
@@ -65,6 +423,13 @@ fn mysql_live() {
         ..Profile::default()
     };
     let password = env::var("DBSTRIDE_TEST_MYSQL_PASSWORD").unwrap();
+    (profile, password)
+}
+
+#[test]
+#[ignore = "requires disposable MySQL and DBSTRIDE_TEST_MYSQL_* environment variables"]
+fn mysql_live() {
+    let (profile, password) = mysql_profile("smoke-mysql");
     let mut worker = Worker::new().unwrap();
     let (session, _) = success(run(
         &mut worker,
@@ -239,12 +604,18 @@ fn mysql_live() {
     ));
     assert_eq!(grid.columns, ["payload", "label"]);
     assert!(grid.rows.is_empty());
-    let (limit, grid) = success(sql(
+    let (mut result, grid) = success(sql(
         &mut worker,
         &format!("SELECT * FROM {table} ORDER BY id"),
     ));
     assert_eq!(grid.rows.len(), 20);
-    assert!(limit.message.contains("仅显示前 20"));
+    assert!(!result.truncated);
+    let mut pages = result.pages.take().unwrap();
+    assert_eq!(pages.page_count(), 2);
+    let second_page = pages.read_page(1).unwrap();
+    assert_eq!(second_page.len(), 11);
+    assert_eq!(second_page[0][0].as_deref(), Some("21"));
+    assert_eq!(pages.read_page(0).unwrap(), grid.rows);
     assert_eq!(success(sql(&mut worker, "BEGIN")).0.transaction, Some(true));
     success(sql(
         &mut worker,

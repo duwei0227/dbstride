@@ -41,6 +41,7 @@ fn collect(worker: &Worker, id: u64) -> Reply {
         match event.update {
             Update::Columns(columns) => grid.columns = columns,
             Update::Rows(rows) => grid.rows.extend(rows),
+            Update::Counting => {}
             Update::Finished {
                 result, connected, ..
             } => return (result, grid, connected),
@@ -340,14 +341,16 @@ fn mysql_grid_edits() {
         &mut worker,
         &profile,
         None,
-        Action::Preview(
-            Object {
+        Action::Preview {
+            object: Object {
                 schema: profile.database.clone(),
                 name: composite.clone(),
                 view: false,
             },
-            None,
-        ),
+            after: None,
+            page: 0,
+            count_total: true,
+        },
         20,
         5,
     ));
@@ -599,17 +602,28 @@ fn mysql_live() {
         &mut worker,
         &profile,
         None,
-        Action::Preview(object.clone(), None),
+        Action::Preview {
+            object: object.clone(),
+            after: None,
+            page: 0,
+            count_total: true,
+        },
         20,
         5,
     ));
     assert_eq!(grid.rows.len(), 20);
     assert_eq!(page.next.as_deref(), Some("20"));
+    assert_eq!(page.preview_total_pages, Some(2));
     let (_, grid) = success(run(
         &mut worker,
         &profile,
         None,
-        Action::Preview(object, page.next),
+        Action::Preview {
+            object,
+            after: page.next,
+            page: 1,
+            count_total: false,
+        },
         20,
         5,
     ));
@@ -623,11 +637,32 @@ fn mysql_live() {
     assert!(grid.rows.is_empty());
     let (capped, grid) = success(sql(
         &mut worker,
-        &format!("SELECT * FROM {table} ORDER BY id -- use the client limit"),
+        &format!("SELECT * FROM {table} WHERE id > 5 ORDER BY id -- use the client limit"),
     ));
     assert_eq!(grid.rows.len(), 20);
-    assert_eq!(grid.rows.last().unwrap()[0].as_deref(), Some("20"));
+    assert_eq!(grid.rows.last().unwrap()[0].as_deref(), Some("25"));
     assert!(capped.pages.is_none());
+    let pagination = capped.sql_pagination.unwrap();
+    assert_eq!(pagination.total_rows, 26);
+    assert_eq!(pagination.page_count(), 2);
+    let (_, following_page) = success(run(
+        &mut worker,
+        &profile,
+        None,
+        Action::SqlPage(pagination, 1),
+        20,
+        5,
+    ));
+    assert_eq!(following_page.rows.len(), 6);
+    assert_eq!(following_page.rows[0][0].as_deref(), Some("26"));
+    let (joined, joined_grid) = success(sql(
+        &mut worker,
+        &format!(
+            "SELECT a.id, b.id FROM {table} a JOIN {table} b ON a.id = b.id WHERE a.id > 5 ORDER BY a.id"
+        ),
+    ));
+    assert_eq!(joined_grid.columns, ["id", "id"]);
+    assert_eq!(joined.sql_pagination.unwrap().total_rows, 26);
     let (mut result, grid) = success(run(
         &mut worker,
         &profile,
@@ -638,6 +673,7 @@ fn mysql_live() {
     ));
     assert_eq!(grid.rows.len(), 20);
     assert!(!result.truncated);
+    assert!(result.sql_pagination.is_none());
     let mut pages = result.pages.take().unwrap();
     assert_eq!(pages.page_count(), 2);
     let second_page = pages.read_page(1).unwrap();
@@ -765,7 +801,7 @@ fn mysql_live() {
                 assert_eq!(rows[0][0].as_deref(), Some("1"));
                 break;
             }
-            Update::Columns(_) => {}
+            Update::Columns(_) | Update::Counting => {}
             Update::Finished { .. } => panic!("expected rows from the running query"),
         }
     }

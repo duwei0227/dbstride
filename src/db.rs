@@ -149,9 +149,15 @@ pub enum Action {
     Disconnect,
     Objects,
     Sql(String),
+    SqlPage(SqlPagination, usize),
     Command(String),
     Structure(Object),
-    Preview(Object, Option<String>),
+    Preview {
+        object: Object,
+        after: Option<String>,
+        page: usize,
+        count_total: bool,
+    },
     Scan(Option<String>),
     CompleteKeys(String),
     CompleteColumns(Object),
@@ -176,6 +182,7 @@ pub enum TransactionAction {
 pub enum Update {
     Columns(Vec<String>),
     Rows(Vec<Row>),
+    Counting,
     Finished {
         result: Result<Outcome, Failure>,
         connected: bool,
@@ -197,8 +204,26 @@ pub struct Outcome {
     pub affected_rows: Option<u64>,
     pub truncated: bool,
     pub pages: Option<Box<ResultPages>>,
+    pub sql_pagination: Option<SqlPagination>,
+    pub preview_total_pages: Option<usize>,
+    pub preview_has_next: bool,
+    returned_rows: Option<usize>,
     pub edit_target: Option<Box<EditTarget>>,
     pub edit_result: Option<Box<EditResult>>,
+}
+
+#[derive(Clone)]
+pub struct SqlPagination {
+    sql: String,
+    database: Option<String>,
+    connection_id: u32,
+    pub total_rows: usize,
+}
+
+impl SqlPagination {
+    pub fn page_count(&self) -> usize {
+        self.total_rows.div_ceil(query::RESULT_PAGE_SIZE)
+    }
 }
 
 pub struct Failure {
@@ -451,7 +476,7 @@ impl Worker {
             let mut session = saved.take();
             let had_session = session.is_some();
             let cancel_target = match (&session, &action) {
-                (Some(Session::Mysql(conn, Some(server_uuid))), Action::Sql(_)) => {
+                (Some(Session::Mysql(conn, Some(server_uuid))), Action::Sql(_) | Action::SqlPage(..)) => {
                     Some(MysqlCancelTarget {
                         opts: conn.opts().clone(),
                         server_uuid: server_uuid.clone(),
@@ -694,11 +719,19 @@ impl Session {
             (Self::Mysql(conn, _), Action::Structure(object)) => {
                 mysql_structure(conn, &object).await
             }
-            (Self::Mysql(conn, _), Action::Preview(object, after)) => {
+            (
+                Self::Mysql(conn, _),
+                Action::Preview {
+                    object,
+                    after,
+                    page,
+                    count_total,
+                },
+            ) => {
                 mysql_preview(
                     conn,
                     &object,
-                    after.as_deref(),
+                    (after.as_deref(), page, count_total),
                     limit.clamp(1, query::RESULT_PAGE_SIZE),
                     output,
                     !profile.read_only,
@@ -730,12 +763,58 @@ impl Session {
                         ..Outcome::default()
                     }
                 } else {
-                    mysql_query(conn, sql, limit, output, !profile.read_only).await?
+                    let limited = query::mysql_with_default_limit(sql, limit);
+                    let added_limit = matches!(limited, std::borrow::Cow::Owned(_));
+                    let pagination = if added_limit && query::mysql_can_count_and_page(sql) {
+                        // Finish the count before the user statement sets FOUND_ROWS().
+                        let statement = conn.prep(limited.as_ref()).await?;
+                        output.send(Update::Counting);
+                        if let Some(total_rows) =
+                            mysql_count_query(conn, sql, statement.columns().len()).await?
+                        {
+                            Some(SqlPagination {
+                                sql: sql.to_owned(),
+                                database: mysql_current_database(conn).await?,
+                                connection_id: conn.id(),
+                                total_rows,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let mut result =
+                        mysql_query(conn, sql, limited.as_ref(), output, !profile.read_only)
+                            .await?;
+                    result.sql_pagination = pagination;
+                    if added_limit
+                        && result.sql_pagination.is_none()
+                        && result.returned_rows == Some(limit.max(1))
+                    {
+                        result.truncated = true;
+                    }
+                    result
                 };
                 if head == "USE" {
                     outcome.database = conn.query_first("SELECT DATABASE()").await?;
                 }
                 Ok(outcome)
+            }
+            (Self::Mysql(conn, _), Action::SqlPage(pagination, page)) => {
+                ensure!(page < pagination.page_count(), "结果页不存在");
+                ensure!(
+                    conn.id() == pagination.connection_id
+                        && mysql_current_database(conn).await? == pagination.database,
+                    "执行会话或默认库已变化，请重新执行查询"
+                );
+                let offset = page * query::RESULT_PAGE_SIZE;
+                let sql = format!(
+                    "{}\nLIMIT {} OFFSET {offset}",
+                    pagination.sql,
+                    query::RESULT_PAGE_SIZE
+                );
+                mysql_query(conn, &pagination.sql, &sql, output, !profile.read_only).await
             }
             (Self::Mysql(conn, _), Action::CompleteColumns(object)) => {
                 let columns: Vec<String> = conn.exec(
@@ -849,7 +928,7 @@ fn ident(input: &str) -> String {
 async fn mysql_preview(
     conn: &mut Conn,
     object: &Object,
-    after: Option<&str>,
+    (after, page, count_total): (Option<&str>, usize, bool),
     limit: usize,
     output: &Output,
     editable: bool,
@@ -880,8 +959,17 @@ async fn mysql_preview(
             params.push(MysqlValue::from(after));
         }
         sql.push_str(&format!(" ORDER BY {escaped}"));
+    } else if !primary.is_empty() {
+        let columns = primary
+            .iter()
+            .map(|(name, _)| ident(name))
+            .collect::<Vec<_>>();
+        sql.push_str(&format!(" ORDER BY {}", columns.join(", ")));
     }
     sql.push_str(&format!(" LIMIT {}", limit + 1));
+    if after.is_none() && page > 0 {
+        sql.push_str(&format!(" OFFSET {}", page * limit));
+    }
     let source = editable
         .then(|| mysql_edit::Source::preview(object))
         .flatten();
@@ -913,15 +1001,20 @@ async fn mysql_preview(
     result.drop_result().await?;
     let count = rows.len();
     output.send(Update::Rows(rows));
+    output.received_result();
     let edit_target = edit.and_then(mysql_edit::Projection::target);
-    let message = if more && key.is_none() {
-        format!("仅显示前 {count} 行 · 缺少单列整数主键")
+    let preview_total_pages = if count_total {
+        output.send(Update::Counting);
+        mysql_count(conn, format!("SELECT COUNT(*) FROM {table}"))
+            .await?
+            .map(|total| total.div_ceil(limit))
     } else {
-        format!("本页 {count} 行")
+        None
     };
     Ok(Outcome {
-        message,
-        truncated: more && key.is_none(),
+        message: format!("本页 {count} 行"),
+        preview_total_pages,
+        preview_has_next: more,
         next: if more { last } else { None },
         edit_target,
         ..Outcome::default()
@@ -931,15 +1024,14 @@ async fn mysql_preview(
 async fn mysql_query(
     conn: &mut Conn,
     sql: &str,
-    limit: usize,
+    execution_sql: &str,
     output: &Output,
     editable: bool,
 ) -> Result<Outcome> {
     let source = editable.then(|| mysql_edit::select_source(sql)).flatten();
     // Inspect the source first so diagnostics still refer to the user's statement.
     let edit_table = mysql_edit::load_table(conn, source).await?;
-    let sql = query::mysql_with_default_limit(sql, limit);
-    let mut result = conn.exec_iter(sql.as_ref(), ()).await?;
+    let mut result = conn.exec_iter(execution_sql, ()).await?;
     let mut edit =
         edit_table.and_then(|table| mysql_edit::Projection::new(table, result.columns_ref()));
     let columns: Vec<_> = result
@@ -1006,10 +1098,49 @@ async fn mysql_query(
     let edit_target = edit.and_then(mysql_edit::Projection::target);
     Ok(Outcome {
         message: format!("{count} 行"),
+        returned_rows: Some(count),
         pages,
         edit_target,
         ..Outcome::default()
     })
+}
+
+async fn mysql_current_database(conn: &mut Conn) -> Result<Option<String>> {
+    Ok(conn
+        .query_first::<(Option<String>,), _>("SELECT DATABASE()")
+        .await?
+        .and_then(|(name,)| name))
+}
+
+async fn mysql_count(conn: &mut Conn, sql: String) -> Result<Option<usize>> {
+    count_result(conn.query_first::<u64, _>(sql).await)
+}
+
+async fn mysql_count_query(conn: &mut Conn, sql: &str, columns: usize) -> Result<Option<usize>> {
+    let count = format!("SELECT COUNT(*) FROM ({sql}\n) AS dbstride_count");
+    let result = conn.query_first::<u64, _>(&count).await;
+    if matches!(&result, Err(mysql_async::Error::Server(error)) if error.code == 1060)
+        && columns > 0
+    {
+        let aliases = (1..=columns)
+            .map(|index| format!("c{index}"))
+            .collect::<Vec<_>>();
+        return mysql_count(conn, format!("{count} ({})", aliases.join(", "))).await;
+    }
+    count_result(result)
+}
+
+fn count_result(result: mysql_async::Result<Option<u64>>) -> Result<Option<usize>> {
+    match result {
+        Ok(count) => Ok(count.and_then(|count| usize::try_from(count).ok())),
+        // A refused count must not replace an already retrieved result grid.
+        Err(mysql_async::Error::Server(error))
+            if matches!(error.code, 1054 | 1060 | 1064 | 1142 | 1143 | 1235 | 1356) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn mysql_row(row: MysqlRow) -> Row {

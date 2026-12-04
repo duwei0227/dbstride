@@ -258,6 +258,88 @@ fn mysql_needs_default_limit(sql: &str) -> bool {
             .any(|pair| matches!(pair, [Symbol(':'), Symbol('=')]))
 }
 
+pub(crate) fn mysql_can_count_and_page(sql: &str) -> bool {
+    use SqlToken::{OptimizerHint, Quoted, Symbol, Word};
+
+    if !mysql_needs_default_limit(sql) {
+        return false;
+    }
+    let Some(tokens) = sql_tokens(sql) else {
+        return false;
+    };
+    // A page replays the query. Leave user variables, locking reads, and
+    // unrecognized functions on the one-execution path.
+    !tokens.iter().any(|token| {
+        matches!(token, Symbol('@') | OptimizerHint)
+            || ["FOR", "LOCK", "INTO", "SQL_CALC_FOUND_ROWS"]
+                .iter()
+                .any(|word| token.is_word(word))
+    }) && tokens
+        .windows(3)
+        .all(|tokens| !matches!(tokens, [Symbol('.'), Word(_) | Quoted(_), Symbol('(')]))
+        && tokens.windows(2).all(|tokens| match tokens {
+            [Quoted(_), Symbol('(')] => false,
+            [Word(word), Symbol('(')] => matches!(
+                word.to_ascii_uppercase().as_str(),
+                "SELECT"
+                    | "AS"
+                    | "FROM"
+                    | "WHERE"
+                    | "ON"
+                    | "IN"
+                    | "EXISTS"
+                    | "AND"
+                    | "OR"
+                    | "NOT"
+                    | "HAVING"
+                    | "BY"
+                    | "JOIN"
+                    | "ALL"
+                    | "DISTINCT"
+                    | "OVER"
+                    | "UNION"
+                    | "INTERSECT"
+                    | "EXCEPT"
+                    | "WHEN"
+                    | "THEN"
+                    | "ELSE"
+                    | "COUNT"
+                    | "SUM"
+                    | "AVG"
+                    | "MIN"
+                    | "MAX"
+                    | "ABS"
+                    | "ROUND"
+                    | "CEIL"
+                    | "FLOOR"
+                    | "COALESCE"
+                    | "NULLIF"
+                    | "IFNULL"
+                    | "IF"
+                    | "CAST"
+                    | "CONVERT"
+                    | "DATE"
+                    | "YEAR"
+                    | "MONTH"
+                    | "DAY"
+                    | "LOWER"
+                    | "UPPER"
+                    | "TRIM"
+                    | "LENGTH"
+                    | "CHAR_LENGTH"
+                    | "CONCAT"
+                    | "SUBSTRING"
+                    | "JSON_EXTRACT"
+                    | "ROW_NUMBER"
+                    | "RANK"
+                    | "DENSE_RANK"
+                    | "DECIMAL"
+                    | "CHAR"
+            ),
+            _ => true,
+        })
+}
+
 pub fn sql_read_only(sql: &str) -> bool {
     let mut plain = String::new();
     sql_chars(sql, |_, ch| plain.push(ch));

@@ -5,8 +5,8 @@ use dbstride::{
     config::{self, Config, Driver, Password, Profile},
     db::{
         Action, CellChange, EditColumn, EditConflict, EditResult, EditTarget, Failure, Grid,
-        Object, Outcome, Pending, ResultPages, Row, SessionKind, Structure, TransactionAction,
-        Update, Worker,
+        Object, Outcome, Pending, ResultPages, Row, SessionKind, SqlPagination, Structure,
+        TransactionAction, Update, Worker,
     },
     query,
 };
@@ -89,42 +89,66 @@ pub enum Click {
     Format,
     Raw,
     Detail(usize, usize),
-    ScrollColumn(usize),
+    Scroll(ScrollAxis, usize),
     ScrollTrack(ScrollTrack),
     Suggestion(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ScrollAxis {
+    Horizontal,
+    Vertical,
+}
+
+impl ScrollAxis {
+    fn coordinate(self, x: u16, y: u16) -> u16 {
+        match self {
+            Self::Horizontal => x,
+            Self::Vertical => y,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct ScrollTrack {
+    pub axis: ScrollAxis,
     pub area: Rect,
-    pub thumb_width: u16,
-    pub left: usize,
-    pub max_left: usize,
+    pub thumb_length: u16,
+    pub offset: usize,
+    pub max_offset: usize,
 }
 
 impl ScrollTrack {
     fn travel(self) -> usize {
-        usize::from(self.area.width - self.thumb_width)
+        usize::from(self.axis.coordinate(self.area.width, self.area.height) - self.thumb_length)
     }
 
     pub fn thumb(self) -> Rect {
-        let start = (self.left * self.travel() + self.max_left / 2) / self.max_left;
-        Rect::new(
-            self.area.x + start as u16,
-            self.area.y,
-            self.thumb_width,
-            self.area.height,
-        )
+        let start = ((self.offset * self.travel() + self.max_offset / 2) / self.max_offset) as u16;
+        match self.axis {
+            ScrollAxis::Horizontal => Rect::new(
+                self.area.x + start,
+                self.area.y,
+                self.thumb_length,
+                self.area.height,
+            ),
+            ScrollAxis::Vertical => Rect::new(
+                self.area.x,
+                self.area.y + start,
+                self.area.width,
+                self.thumb_length,
+            ),
+        }
     }
 
-    fn column_at(self, pointer: u16, grab_offset: u16) -> usize {
+    fn offset_at(self, pointer: u16, grab_offset: u16) -> usize {
         let start = usize::from(
             pointer
-                .saturating_sub(self.area.x)
+                .saturating_sub(self.axis.coordinate(self.area.x, self.area.y))
                 .saturating_sub(grab_offset),
         );
         let travel = self.travel();
-        (start.min(travel) * self.max_left + travel / 2) / travel
+        (start.min(travel) * self.max_offset + travel / 2) / travel
     }
 }
 
@@ -133,7 +157,7 @@ struct ScrollDrag {
     track: ScrollTrack,
     grab_offset: u16,
     origin_pointer: u16,
-    origin_left: usize,
+    origin_offset: usize,
 }
 
 #[derive(Default)]
@@ -176,6 +200,7 @@ pub struct Preview {
     pub object: Object,
     pub pages: Vec<Option<String>>,
     pub next: Option<String>,
+    pub has_next: bool,
     pub total_pages: Option<usize>,
 }
 
@@ -202,7 +227,9 @@ pub struct QueryResult {
     pub error: Option<Failure>,
     pub truncated: bool,
     pub running: bool,
+    pub counting: bool,
     pub pages: Option<Box<ResultPages>>,
+    pub sql_pagination: Option<SqlPagination>,
     pub page_index: usize,
     pub key_scan: bool,
     pub edits: ResultEdits,
@@ -487,9 +514,9 @@ impl View {
 
     fn job_result(&mut self, purpose: &Purpose) -> &mut QueryResult {
         match purpose {
-            Purpose::Sql(index) | Purpose::EditCells(Some(index)) => {
-                &mut self.script.tabs[*index].result
-            }
+            Purpose::Sql(index)
+            | Purpose::SqlPage { tab: index, .. }
+            | Purpose::EditCells(Some(index)) => &mut self.script.tabs[*index].result,
             _ => &mut self.result,
         }
     }
@@ -897,6 +924,11 @@ enum Purpose {
     Objects,
     Query,
     Sql(usize),
+    SqlPage {
+        tab: usize,
+        index: usize,
+        grid: Grid,
+    },
     EditCells(Option<usize>),
     Transaction(TransactionAction),
     Preview,
@@ -1017,9 +1049,12 @@ impl App {
         self.job.is_some()
     }
     pub fn cancellable(&self) -> bool {
-        self.job
-            .as_ref()
-            .is_some_and(|job| matches!(job.purpose, Purpose::Sql(_) | Purpose::Query))
+        self.job.as_ref().is_some_and(|job| {
+            matches!(
+                job.purpose,
+                Purpose::Sql(_) | Purpose::SqlPage { .. } | Purpose::Query
+            )
+        })
     }
 
     pub fn sidebar_items(&self) -> Vec<SidebarItem> {
@@ -1166,19 +1201,30 @@ impl App {
     pub fn poll(&mut self) -> bool {
         let mut updated = false;
         while let Ok(event) = self.worker.rx.try_recv() {
-            let Some(job) = self.job.as_ref().filter(|job| job.pending.id == event.id) else {
+            let Some(job) = self.job.as_mut().filter(|job| job.pending.id == event.id) else {
                 continue;
             };
             updated = true;
             match event.update {
                 Update::Columns(columns) => {
-                    if let Some(view) = self.views.get_mut(&job.owner) {
-                        view.job_result(&job.purpose).grid.columns = columns;
+                    if let Purpose::SqlPage { grid, .. } = &mut job.purpose {
+                        grid.columns = columns;
+                    } else if let Some(view) = self.views.get_mut(&job.owner) {
+                        let result = view.job_result(&job.purpose);
+                        result.counting = false;
+                        result.grid.columns = columns;
                     }
                 }
                 Update::Rows(rows) => {
-                    if let Some(view) = self.views.get_mut(&job.owner) {
+                    if let Purpose::SqlPage { grid, .. } = &mut job.purpose {
+                        grid.rows.extend(rows);
+                    } else if let Some(view) = self.views.get_mut(&job.owner) {
                         view.job_result(&job.purpose).grid.rows.extend(rows);
+                    }
+                }
+                Update::Counting => {
+                    if let Some(view) = self.views.get_mut(&job.owner) {
+                        view.job_result(&job.purpose).counting = true;
                     }
                 }
                 Update::Finished {
@@ -1256,7 +1302,9 @@ impl App {
         let Some(view) = self.views.get_mut(&job.owner) else {
             return;
         };
-        view.job_result(&job.purpose).running = false;
+        let job_result = view.job_result(&job.purpose);
+        job_result.running = false;
+        job_result.counting = false;
         let had_transaction = view.transaction;
         let browser = job.purpose.session_kind() == SessionKind::Browser;
         if browser {
@@ -1266,6 +1314,7 @@ impl App {
                 view.more_keys = false;
                 if let Some(preview) = &mut view.preview {
                     preview.next = None;
+                    preview.has_next = false;
                 }
             }
         } else {
@@ -1278,6 +1327,26 @@ impl App {
                 view.autocommit = false;
                 view.settle_receipts(ReceiptState::Unknown);
             }
+        }
+        if let Purpose::SqlPage { tab, index, grid } = job.purpose {
+            match result {
+                Ok(outcome) => {
+                    view.transaction = outcome.transaction.unwrap_or(view.transaction);
+                    view.autocommit = outcome.autocommit.unwrap_or(view.autocommit);
+                    let result = &mut view.script.tabs[tab].result;
+                    result.edits.set_target(outcome.edit_target);
+                    result.grid = grid;
+                    if result.edits.stale {
+                        result.grid.rows.clear();
+                    }
+                    result.page_index = index;
+                    result.cursor.row = 0;
+                    result.cursor.top = 0;
+                }
+                Err(error) if active => self.notice = error.summary,
+                Err(_) => {}
+            }
+            return;
         }
         if let Purpose::EditCells(tab) = job.purpose {
             match result {
@@ -1346,6 +1415,7 @@ impl App {
                     && let Some(preview) = &mut view.preview
                 {
                     preview.next = None;
+                    preview.has_next = false;
                 }
                 if active
                     && matches!(job.purpose, Purpose::Suggest)
@@ -1423,7 +1493,10 @@ impl App {
                     && let Some(preview) = &mut view.preview
                 {
                     preview.next = outcome.next;
-                    if preview.next.is_none() && !outcome.truncated {
+                    preview.has_next = outcome.preview_has_next;
+                    if let Some(total) = outcome.preview_total_pages {
+                        preview.total_pages = Some(total);
+                    } else if !preview.has_next && preview.total_pages.is_none() {
                         preview.total_pages = Some(
                             if preview.pages.len() == 1 && view.result.grid.rows.is_empty() {
                                 0
@@ -1445,6 +1518,7 @@ impl App {
                 }
                 if matches!(job.purpose, Purpose::Sql(_) | Purpose::Query) {
                     result.pages = outcome.pages;
+                    result.sql_pagination = outcome.sql_pagination;
                 }
                 if !outcome.message.is_empty() {
                     result.status = outcome.message;
@@ -1535,38 +1609,87 @@ impl App {
                 object: object.clone(),
                 pages: vec![None],
                 next: None,
+                has_next: false,
                 total_pages: None,
             });
             view.more_keys = false;
         }
         self.focus = Focus::Results;
-        self.start(Action::Preview(object, None), Purpose::Preview);
+        self.start(
+            Action::Preview {
+                object,
+                after: None,
+                page: 0,
+                count_total: true,
+            },
+            Purpose::Preview,
+        );
     }
 
     fn page(&mut self, forward: bool) {
+        let busy = self.busy();
         if let Some(view) = self.view_mut() {
+            let tab = view.script.selected;
+            let connected = view.connected;
             let result = view.shown_result_mut();
-            if let Some(pages) = &mut result.pages {
+            if result.pages.is_some() || result.sql_pagination.is_some() {
+                let total = result
+                    .sql_pagination
+                    .as_ref()
+                    .map(SqlPagination::page_count)
+                    .or_else(|| result.pages.as_ref().map(|pages| pages.page_count()))
+                    .unwrap_or(0);
                 let target = if forward {
                     result
                         .page_index
                         .checked_add(1)
-                        .filter(|&index| index < pages.page_count())
+                        .filter(|&index| index < total)
                 } else {
                     result.page_index.checked_sub(1)
                 };
-                if let Some(index) = target {
+                let Some(index) = target else { return };
+                if let Some(pages) = result
+                    .pages
+                    .as_mut()
+                    .filter(|pages| index < pages.page_count())
+                {
                     match pages.read_page(index) {
-                        Ok(rows) => {
+                        Ok(rows)
+                            if result.sql_pagination.as_ref().is_none_or(|pagination| {
+                                let expected = (pagination.total_rows
+                                    - index * query::RESULT_PAGE_SIZE)
+                                    .min(query::RESULT_PAGE_SIZE);
+                                rows.len() == expected
+                            }) =>
+                        {
                             result.grid.rows = rows;
                             result.page_index = index;
                             result.cursor.row = 0;
                             result.cursor.top = 0;
                             self.focus = Focus::Results;
                             self.notice.clear();
+                            return;
                         }
-                        Err(error) => self.notice = format!("无法读取结果页 · {error}"),
+                        Ok(_) => {}
+                        Err(error) => {
+                            self.notice = format!("无法读取结果页 · {error}");
+                            return;
+                        }
                     }
+                }
+                if !busy
+                    && connected
+                    && let Some(pagination) = result.sql_pagination.clone()
+                {
+                    self.focus = Focus::Results;
+                    self.start(
+                        Action::SqlPage(pagination, index),
+                        Purpose::SqlPage {
+                            tab,
+                            index,
+                            grid: Grid::default(),
+                        },
+                    );
                 }
                 return;
             }
@@ -1582,19 +1705,21 @@ impl App {
         }
         if let Some(preview) = &mut view.preview {
             if forward {
-                let Some(next) = preview.next.take() else {
+                if !preview.has_next {
                     return;
-                };
-                preview.pages.push(Some(next));
+                }
+                preview.pages.push(preview.next.take());
             } else if preview.pages.len() > 1 {
                 preview.pages.pop();
             } else {
                 return;
             }
-            let action = Action::Preview(
-                preview.object.clone(),
-                preview.pages.last().cloned().flatten(),
-            );
+            let action = Action::Preview {
+                object: preview.object.clone(),
+                after: preview.pages.last().cloned().flatten(),
+                page: preview.pages.len() - 1,
+                count_total: false,
+            };
             self.start(action, Purpose::Preview);
         } else if forward && view.more_keys {
             view.more_keys = false;
@@ -2473,7 +2598,10 @@ impl App {
                         self.scroll_drag = None;
                         match hit {
                             Some(Click::ScrollTrack(track)) => {
-                                self.start_scroll_drag(track, mouse.column);
+                                self.start_scroll_drag(
+                                    track,
+                                    track.axis.coordinate(mouse.column, mouse.row),
+                                );
                             }
                             Some(action) => self.click(action),
                             None => {}
@@ -2481,12 +2609,13 @@ impl App {
                     }
                     MouseEventKind::Drag(MouseButton::Left) if self.modal.is_none() => {
                         if let Some(drag) = self.scroll_drag {
-                            let col = if mouse.column == drag.origin_pointer {
-                                drag.origin_left
+                            let pointer = drag.track.axis.coordinate(mouse.column, mouse.row);
+                            let offset = if pointer == drag.origin_pointer {
+                                drag.origin_offset
                             } else {
-                                drag.track.column_at(mouse.column, drag.grab_offset)
+                                drag.track.offset_at(pointer, drag.grab_offset)
                             };
-                            self.scroll_to_column(col);
+                            self.scroll_to(drag.track.axis, offset);
                         }
                     }
                     MouseEventKind::Up(MouseButton::Left) => self.scroll_drag = None,
@@ -2517,11 +2646,7 @@ impl App {
                             self.sidebar_move(dy);
                         } else if matches!(
                             hit,
-                            Some(
-                                Click::Detail(_, _)
-                                    | Click::ScrollColumn(_)
-                                    | Click::ScrollTrack(_)
-                            )
+                            Some(Click::Detail(_, _) | Click::Scroll(..) | Click::ScrollTrack(_))
                         ) {
                             self.move_results(
                                 if mouse.modifiers.contains(KeyModifiers::SHIFT) {
@@ -2542,9 +2667,7 @@ impl App {
                             && matches!(
                                 hit,
                                 Some(
-                                    Click::Detail(_, _)
-                                        | Click::ScrollColumn(_)
-                                        | Click::ScrollTrack(_)
+                                    Click::Detail(_, _) | Click::Scroll(..) | Click::ScrollTrack(_)
                                 )
                             ) =>
                     {
@@ -2574,29 +2697,39 @@ impl App {
             return;
         }
         let thumb = track.thumb();
-        let (grab_offset, left) = if (thumb.x..thumb.right()).contains(&pointer) {
-            (pointer - thumb.x, track.left)
+        let start = track.axis.coordinate(thumb.x, thumb.y);
+        let (grab_offset, offset) = if (start..start + track.thumb_length).contains(&pointer) {
+            (pointer - start, track.offset)
         } else {
-            let grab_offset = track.thumb_width / 2;
-            (grab_offset, track.column_at(pointer, grab_offset))
+            let grab_offset = track.thumb_length / 2;
+            (grab_offset, track.offset_at(pointer, grab_offset))
         };
         self.scroll_drag = Some(ScrollDrag {
             track,
             grab_offset,
             origin_pointer: pointer,
-            origin_left: left,
+            origin_offset: offset,
         });
-        self.scroll_to_column(left);
+        self.scroll_to(track.axis, offset);
     }
 
-    fn scroll_to_column(&mut self, col: usize) {
+    fn scroll_to(&mut self, axis: ScrollAxis, offset: usize) {
         if let Some(view) = self.view_mut()
             && view.shown_result().edits.inline.is_none()
         {
-            let cursor = &mut view.shown_result_mut().cursor;
-            if cursor.left != col {
-                cursor.left = col;
-                cursor.col = col;
+            let result = view.shown_result_mut();
+            let cursor = &mut result.cursor;
+            match axis {
+                ScrollAxis::Horizontal if cursor.left != offset => {
+                    cursor.left = offset;
+                    cursor.col = offset;
+                }
+                ScrollAxis::Vertical => {
+                    let height = cursor.height.max(1);
+                    cursor.top = offset.min(result.grid.rows.len().saturating_sub(height));
+                    cursor.row = cursor.row.clamp(cursor.top, cursor.top + height - 1);
+                }
+                ScrollAxis::Horizontal => {}
             }
             self.last_cell_click = None;
             self.focus = Focus::Results;
@@ -3352,7 +3485,7 @@ impl App {
                     self.open_detail(row, col);
                 }
             }
-            Click::ScrollColumn(col) => self.scroll_to_column(col),
+            Click::Scroll(axis, offset) => self.scroll_to(axis, offset),
             Click::Suggestion(index) => self.accept(index),
             _ => {}
         }

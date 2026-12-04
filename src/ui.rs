@@ -1,6 +1,6 @@
 use crate::app::{
     App, CellEditor, Click, Confirmation, Detail, Field, Focus, Form, Modal, QueryResult,
-    ReceiptState, ScrollTrack, SidebarItem, View,
+    ReceiptState, ScrollAxis, ScrollTrack, SidebarItem, View,
 };
 use dbstride::{
     config::{Driver, seed_address},
@@ -554,8 +554,7 @@ fn draw_results(
         || !result.edits.status.is_empty()
         || (result.edits.target.is_some() && !result.grid.rows.is_empty());
     let reading_results = result.running
-        && !view.script.tabs.is_empty()
-        && !result.grid.rows.is_empty()
+        && (result.counting || (!view.script.tabs.is_empty() && !result.grid.rows.is_empty()))
         && inside.height >= 4 + u16::from(edit_status);
     let has_footer = result.error.is_none()
         && result.receipt.is_none()
@@ -612,32 +611,46 @@ fn draw_results(
         let mut left = footer;
         let page = view.preview.as_ref();
         let cached = result.pages.as_ref().map(|pages| pages.page_count());
-        if cached.is_some() || page.is_some_and(|preview| preview.next.is_some()) || view.more_keys
+        let numbered = result
+            .sql_pagination
+            .as_ref()
+            .map(|pagination| pagination.page_count())
+            .or(cached);
+        let can_page = result.sql_pagination.is_none() || (ready && view.connected);
+        if numbered.is_some_and(|total| total > 1)
+            || page.is_some_and(|preview| preview.has_next)
+            || view.more_keys
         {
             left = button_right(
                 frame,
                 left,
                 "下一页",
-                cached.map_or(ready && view.browser_connected, |total| {
-                    result.page_index + 1 < total
+                numbered.map_or(ready && view.browser_connected, |total| {
+                    can_page && result.page_index + 1 < total
                 }),
                 false,
                 Click::Next,
                 hits,
             );
         }
-        if cached.is_some() || page.is_some_and(|preview| preview.pages.len() > 1) {
+        if numbered.is_some_and(|total| total > 1)
+            || page.is_some_and(|preview| preview.pages.len() > 1)
+        {
             left = button_right(
                 frame,
                 left,
                 "上一页",
-                cached.map_or(ready && view.browser_connected, |_| result.page_index > 0),
+                numbered.map_or(ready && view.browser_connected, |_| {
+                    can_page && result.page_index > 0
+                }),
                 false,
                 Click::Previous,
                 hits,
             );
         }
-        let mut label = if reading_results {
+        let mut label = if result.counting {
+            "正在计算总页数…".into()
+        } else if reading_results {
             "仍在读取后续结果…".into()
         } else {
             let (current, total) = if let Some(preview) = page {
@@ -654,7 +667,9 @@ fn draw_results(
             } else {
                 (
                     result.page_index + 1,
-                    cached.or(Some(usize::from(!result.grid.rows.is_empty()))),
+                    numbered.or_else(|| {
+                        (!result.truncated).then_some(usize::from(!result.grid.rows.is_empty()))
+                    }),
                 )
             };
             let current = if total == Some(0) { 0 } else { current };
@@ -1150,26 +1165,36 @@ fn draw_grid(
         })
         .collect::<Vec<_>>();
     let has_rows = !grid.rows.is_empty();
+    let horizontal_height = |area: Rect, max_left| {
+        u16::from(max_left > 0 && has_rows && area.width >= 4 && area.height >= 6)
+    };
+    let initial = ResultTableLayout::new(area, has_rows);
+    let horizontal = horizontal_height(area, last_column_offset(&widths, initial.inner.width));
+    let initial_rows = ResultTableLayout::new(
+        Rect {
+            height: area.height - horizontal,
+            ..area
+        },
+        has_rows,
+    )
+    .visible_rows();
+    let show_vertical = area.width >= 6 && initial_rows > 0 && grid.rows.len() > initial_rows;
+    let [area, vertical] = Layout::horizontal([
+        Constraint::Min(1),
+        Constraint::Length(u16::from(show_vertical)),
+    ])
+    .areas(area);
     let viewport_width = ResultTableLayout::new(area, has_rows).inner.width;
-    let mut remaining = viewport_width;
-    let fitting = widths
-        .iter()
-        .rev()
-        .take_while(|&&width| {
-            let fits = width <= remaining;
-            remaining = remaining.saturating_sub(width + 1);
-            fits
-        })
-        .count();
-    let max_left = widths.len() - fitting.max(1);
-    let scrollbar_height =
-        u16::from(max_left > 0 && has_rows && area.width >= 4 && area.height >= 6);
+    let max_left = last_column_offset(&widths, viewport_width);
+    let scrollbar_height = horizontal_height(area, max_left);
     let [area, scrollbar] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(scrollbar_height)]).areas(area);
     let table = ResultTableLayout::new(area, has_rows);
     cursor.row = cursor.row.min(grid.rows.len().saturating_sub(1));
     cursor.col = cursor.col.min(grid.columns.len() - 1);
     cursor.height = table.visible_rows().max(1);
+    let max_top = grid.rows.len().saturating_sub(cursor.height);
+    cursor.top = cursor.top.min(max_top);
     cursor.left = cursor.left.min(cursor.col).min(max_left);
     let count = loop {
         let count = column_layout(&widths[cursor.left..], table.inner.width).len();
@@ -1268,6 +1293,27 @@ fn draw_grid(
             hits,
         );
     }
+    if show_vertical {
+        let vertical = Rect {
+            height: area.height,
+            ..vertical
+        };
+        draw_vertical_scrollbar(frame, vertical, cursor.top, max_top, cursor.height, hits);
+    }
+}
+
+fn last_column_offset(widths: &[u16], viewport_width: u16) -> usize {
+    let mut remaining = viewport_width;
+    let fitting = widths
+        .iter()
+        .rev()
+        .take_while(|&&width| {
+            let fits = width <= remaining;
+            remaining = remaining.saturating_sub(width + 1);
+            fits
+        })
+        .count();
+    widths.len() - fitting.max(1)
 }
 
 fn draw_horizontal_scrollbar(
@@ -1285,25 +1331,76 @@ fn draw_horizontal_scrollbar(
             usize::from(track_width - 1),
         );
     let track = ScrollTrack {
+        axis: ScrollAxis::Horizontal,
         area: Rect::new(area.x + 1, area.y, track_width, area.height),
-        thumb_width: thumb_width as u16,
-        left,
-        max_left,
+        thumb_length: thumb_width as u16,
+        offset: left,
+        max_offset: max_left,
     };
+    let thumb = track.thumb();
     let buffer = frame.buffer_mut();
-    buffer.set_style(area, Style::new().bg(INPUT_BACKGROUND));
-    buffer.set_style(track.thumb(), Style::new().bg(ACCENT));
+    let half = "▄";
+    buffer.set_string(
+        track.area.x,
+        area.y,
+        half.repeat(usize::from(track_width)),
+        Style::new().fg(INPUT_BACKGROUND),
+    );
+    buffer.set_string(
+        thumb.x,
+        thumb.y,
+        half.repeat(usize::from(thumb.width)),
+        Style::new().fg(ACCENT),
+    );
     hits.push((
         Rect::new(area.x, area.y, 1, area.height),
-        Click::ScrollColumn(left.saturating_sub(1)),
+        Click::Scroll(track.axis, left.saturating_sub(1)),
     ));
     hits.push((track.area, Click::ScrollTrack(track)));
     hits.push((
         Rect::new(area.right() - 1, area.y, 1, area.height),
-        Click::ScrollColumn((left + 1).min(max_left)),
+        Click::Scroll(track.axis, (left + 1).min(max_left)),
     ));
     buffer.set_string(area.x, area.y, "<", Style::new().fg(DIM));
     buffer.set_string(area.right() - 1, area.y, ">", Style::new().fg(DIM));
+}
+
+fn draw_vertical_scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    top: usize,
+    max_top: usize,
+    visible_rows: usize,
+    hits: &mut Hits,
+) {
+    let arrow = u16::from(area.height >= 4);
+    let track_area = Rect::new(area.x, area.y + arrow, 1, area.height - arrow * 2);
+    let track_length = usize::from(track_area.height);
+    let thumb_length =
+        (track_length * visible_rows / (max_top + visible_rows)).clamp(1, track_length - 1) as u16;
+    let track = ScrollTrack {
+        axis: ScrollAxis::Vertical,
+        area: track_area,
+        thumb_length,
+        offset: top,
+        max_offset: max_top,
+    };
+    let buffer = frame.buffer_mut();
+    buffer.set_style(track.area, Style::new().bg(INPUT_BACKGROUND));
+    buffer.set_style(track.thumb(), Style::new().bg(ACCENT));
+    hits.push((track.area, Click::ScrollTrack(track)));
+    if arrow > 0 {
+        buffer.set_string(area.x, area.y, "^", Style::new().fg(DIM));
+        buffer.set_string(area.x, area.bottom() - 1, "v", Style::new().fg(DIM));
+        hits.push((
+            Rect::new(area.x, area.y, 1, 1),
+            Click::Scroll(track.axis, top.saturating_sub(1)),
+        ));
+        hits.push((
+            Rect::new(area.x, area.bottom() - 1, 1, 1),
+            Click::Scroll(track.axis, (top + 1).min(max_top)),
+        ));
+    }
 }
 
 fn column_layout(widths: &[u16], width: u16) -> Vec<u16> {
@@ -2400,7 +2497,9 @@ mod editor_tests {
         );
         let thumb = track.thumb();
         assert_eq!(thumb.height, 1);
-        assert_eq!(buffer[(thumb.x, thumb.y)].bg, ACCENT);
+        assert_eq!(buffer[(thumb.x, thumb.y)].symbol(), "▄");
+        assert_eq!(buffer[(thumb.x, thumb.y)].fg, ACCENT);
+        assert_ne!(buffer[(thumb.x, thumb.y)].bg, ACCENT);
         let send_mouse = |app: &mut App, kind, column, row| {
             app.on_event(Event::Mouse(MouseEvent {
                 kind,
@@ -2430,11 +2529,11 @@ mod editor_tests {
             );
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
             let updated = get_track(&app);
-            assert_eq!(updated.thumb_width, track.thumb_width);
-            assert!(updated.left >= previous);
-            previous = updated.left;
+            assert_eq!(updated.thumb_length, track.thumb_length);
+            assert!(updated.offset >= previous);
+            previous = updated.offset;
         }
-        assert_eq!(previous, track.max_left);
+        assert_eq!(previous, track.max_offset);
         let shown = screen(&terminal);
         assert!(shown.contains("column_19") && !shown.contains("column_00"));
 
@@ -2450,7 +2549,7 @@ mod editor_tests {
             grab,
             thumb.y,
         );
-        assert_eq!(app.view().unwrap().result.cursor.left, track.max_left);
+        assert_eq!(app.view().unwrap().result.cursor.left, track.max_offset);
         send_mouse(
             &mut app,
             MouseEventKind::Down(MouseButton::Left),
@@ -2458,6 +2557,76 @@ mod editor_tests {
             thumb.y,
         );
         assert_eq!(app.view().unwrap().result.cursor.left, 0);
+    }
+
+    #[test]
+    fn vertical_scrollbar_drags_to_the_last_row_without_turning_the_page() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let mut app = test_app();
+        app.view_mut().unwrap().result.grid = Grid {
+            columns: (0..12).map(|col| format!("column_{col:02}")).collect(),
+            rows: (0..20)
+                .map(|row| vec![Some(format!("record_{row:02}")); 12])
+                .collect(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let track = app
+            .hits
+            .iter()
+            .find_map(|(_, action)| match action {
+                Click::ScrollTrack(track) if track.axis == ScrollAxis::Vertical => Some(*track),
+                _ => None,
+            })
+            .unwrap();
+        assert!(app.hits.iter().any(|(_, action)| matches!(
+            action, Click::ScrollTrack(track) if track.axis == ScrollAxis::Horizontal
+        )));
+        let thumb = track.thumb();
+        assert_eq!(terminal.backend().buffer()[(thumb.x, thumb.y)].bg, ACCENT);
+        let mouse = |app: &mut App, kind, column, row| {
+            app.on_event(Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            thumb.x,
+            thumb.y,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            thumb.x - 1,
+            track.area.bottom() - 1,
+        );
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let result = app.view().unwrap().shown_result();
+        assert_eq!(result.cursor.top, track.max_offset);
+        assert_eq!(result.cursor.left, 0);
+        assert_eq!(result.page_index, 0);
+        assert!(screen(&terminal).contains("record_19"));
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            thumb.x - 1,
+            track.area.bottom() - 1,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            thumb.x,
+            track.area.y,
+        );
+        assert_eq!(
+            app.view().unwrap().shown_result().cursor.top,
+            track.max_offset
+        );
     }
 
     #[test]

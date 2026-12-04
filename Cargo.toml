@@ -22,7 +22,7 @@ toml = "0.8"
 tui-textarea = "0.7"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
-zeroize = "1"
+zeroize = { version = "1", features = ["serde"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "vendored"] }

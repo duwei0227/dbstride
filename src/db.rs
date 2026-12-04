@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use mysql_async::{
-    Conn, OptsBuilder, Row as MysqlRow, SslOpts, Value as MysqlValue, consts::StatusFlags,
+    Conn, Opts, OptsBuilder, Row as MysqlRow, SslOpts, Value as MysqlValue, consts::StatusFlags,
     prelude::Queryable,
 };
 use redis::{
@@ -16,11 +16,13 @@ use redis::{
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
+    future::Future,
     io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex as StdMutex, mpsc},
     time::Duration,
 };
 use tokio::sync::{Mutex, oneshot};
+use tokio::time::{Instant, sleep_until, timeout as with_timeout};
 
 #[path = "mysql_edit.rs"]
 mod mysql_edit;
@@ -138,6 +140,7 @@ pub enum Update {
     Finished {
         result: Result<Outcome, Failure>,
         connected: bool,
+        mysql_status: Option<StatusFlags>,
     },
 }
 
@@ -163,6 +166,49 @@ pub struct Failure {
     pub summary: String,
     pub detail: String,
     pub hint: Option<&'static str>,
+}
+
+impl Failure {
+    fn interrupted(seconds: u64, reading_results: bool) -> Self {
+        let operation = if reading_results {
+            "结果读取"
+        } else {
+            "SQL 执行"
+        };
+        Self {
+            summary: format!("{operation}超时（{seconds} 秒），已取消当前语句"),
+            detail: "MySQL 已中断当前语句，原会话仍可用。已显示的结果可能不完整。".into(),
+            hint: Some("如涉及写入或提交，请核对结果及当前事务状态。"),
+        }
+    }
+
+    fn timed_out(seconds: u64, had_session: bool, reading_results: bool) -> Self {
+        if reading_results {
+            return Self {
+                summary: format!("结果读取超时（{seconds} 秒），已保留已显示的行"),
+                detail: format!(
+                    "查询已开始返回数据，但后续结果超过 {seconds} 秒没有进展。当前结果可能不完整，客户端已断开会话。"
+                ),
+                hint: Some("按 F4 重连。涉及写入或提交时，重试前请先核对原执行结果。"),
+            };
+        }
+        let summary = format!("已超时（{seconds} 秒）");
+        if had_session {
+            Self {
+                summary: format!("{summary}，会话已断开"),
+                detail: format!(
+                    "客户端等待 {seconds} 秒后关闭了会话。若本次执行涉及写入或提交，服务端结果可能未知。"
+                ),
+                hint: Some("按 F7 延长超时，按 F4 重连。重试写入前请先核对原执行结果。"),
+            }
+        } else {
+            Self {
+                summary,
+                detail: format!("客户端等待 {seconds} 秒后结束了本次连接尝试。"),
+                hint: None,
+            }
+        }
+    }
 }
 
 impl From<&str> for Failure {
@@ -214,10 +260,10 @@ pub struct Event {
     pub update: Update,
 }
 
-#[derive(Clone)]
 struct Output {
     id: u64,
     tx: mpsc::Sender<Event>,
+    result_activity: StdMutex<Option<Instant>>,
 }
 
 impl Output {
@@ -233,6 +279,22 @@ impl Output {
             columns.iter().map(|name| (*name).to_owned()).collect(),
         ));
         self.send(Update::Rows(rows));
+    }
+
+    fn received_result(&self) {
+        *self.result_activity.lock().unwrap() = Some(Instant::now());
+    }
+
+    async fn wait_until_idle(&self, duration: Duration) -> bool {
+        let mut deadline = Instant::now() + duration;
+        loop {
+            sleep_until(deadline).await;
+            let last_result = *self.result_activity.lock().unwrap();
+            match last_result {
+                Some(last) if last + duration > Instant::now() => deadline = last + duration,
+                _ => return last_result.is_some(),
+            }
+        }
     }
 }
 
@@ -290,6 +352,7 @@ impl Worker {
         let output = Output {
             id: self.id,
             tx: self.tx.clone(),
+            result_activity: StdMutex::new(None),
         };
         let slot = if matches!(action, Action::Test) {
             Slot::default()
@@ -300,56 +363,170 @@ impl Worker {
         self.runtime.spawn(async move {
             let mut saved = slot.lock().await;
             let mut session = saved.take();
+            let had_session = session.is_some();
+            let cancel_target = match (&session, &action) {
+                (Some(Session::Mysql(conn, Some(server_uuid))), Action::Sql(_)) => {
+                    Some(MysqlCancelTarget {
+                        opts: conn.opts().clone(),
+                        server_uuid: server_uuid.clone(),
+                        connection_id: conn.id(),
+                    })
+                }
+                _ => None,
+            };
             let test = matches!(action, Action::Test);
-            let future = async {
-                match action {
-                    Action::Connect | Action::Test => {
-                        let supplied = match password {
-                            Some(password) => Some(password),
-                            None => {
-                                let profile = profile.clone();
-                                tokio::task::spawn_blocking(move || config::password(&profile)).await??
+            let (executed, stop) = {
+                let mut future = std::pin::pin!(async {
+                    match action {
+                        Action::Connect | Action::Test => {
+                            let supplied = match password {
+                                Some(password) => Some(password),
+                                None => {
+                                    let profile = profile.clone();
+                                    tokio::task::spawn_blocking(move || config::password(&profile))
+                                        .await??
+                                }
+                            };
+                            let connected =
+                                Session::connect(&profile, supplied.as_deref().map(String::as_str))
+                                    .await?;
+                            if test {
+                                return Ok(Outcome {
+                                    message: "连接测试成功".into(),
+                                    ..Outcome::default()
+                                });
                             }
-                        };
-                        let connected = Session::connect(&profile, supplied.as_deref().map(String::as_str)).await?;
-                        if test { return Ok(Outcome { message: "连接测试成功".into(), ..Outcome::default() }); }
-                        session = Some(connected);
-                        Ok(Outcome { message: "已连接".into(), transaction: Some(false), ..Outcome::default() })
-                    }
-                    Action::Disconnect => {
-                        session = None;
-                        Ok(Outcome { message: "已断开".into(), transaction: Some(false), ..Outcome::default() })
-                    }
-                    action => session.as_mut().context("请先连接")?.execute(&profile, action, limit, &output).await,
-                }
-            };
-            let mut result = tokio::select! {
-                result = tokio::time::timeout(Duration::from_secs(timeout), future) => {
-                    match result {
-                        Ok(result) => {
-                            if result.as_ref().err().is_some_and(fatal) { session = None; }
-                            result.map_err(Failure::from)
+                            session = Some(connected);
+                            Ok(Outcome {
+                                message: "已连接".into(),
+                                transaction: Some(false),
+                                ..Outcome::default()
+                            })
                         }
-                        Err(_) => { session = None; Err("已超时，客户端停止等待。会话已断开，执行结果可能未知".into()) }
+                        Action::Disconnect => {
+                            session = None;
+                            Ok(Outcome {
+                                message: "已断开".into(),
+                                transaction: Some(false),
+                                ..Outcome::default()
+                            })
+                        }
+                        action => {
+                            session
+                                .as_mut()
+                                .context("请先连接")?
+                                .execute(&profile, action, limit, &output)
+                                .await
+                        }
+                    }
+                });
+                tokio::select! {
+                    result = &mut future => (Some(result), None),
+                    reading_results = output.wait_until_idle(Duration::from_secs(timeout)) => {
+                        let executed = if let Some(target) = cancel_target {
+                            finish_mysql_after_timeout(target, &mut future).await
+                        } else {
+                            None
+                        };
+                        (executed, Some(reading_results))
+                    }
+                    _ = &mut cancelled => (None, None),
+                }
+            };
+            let mut recovered_status = None;
+            let mut result = match (executed, stop) {
+                (Some(Err(error)), Some(reading_results))
+                    if matches!(error.downcast_ref::<mysql_async::Error>(),
+                        Some(mysql_async::Error::Server(server)) if server.code == 1317) =>
+                {
+                    let Some(Session::Mysql(conn, _)) = &mut session else {
+                        unreachable!()
+                    };
+                    if matches!(
+                        with_timeout(Duration::from_secs(3), conn.query_drop("DO 0")).await,
+                        Ok(Ok(()))
+                    ) {
+                        recovered_status = mysql_status(conn);
+                        Err(Failure::interrupted(timeout, reading_results))
+                    } else {
+                        session = None;
+                        Err(Failure::timed_out(timeout, had_session, reading_results))
                     }
                 }
-                _ = &mut cancelled => { session = None; Err("客户端已停止等待。会话已断开，执行结果可能未知".into()) }
+                (Some(result), _) => {
+                    if result.as_ref().err().is_some_and(fatal) {
+                        session = None;
+                    }
+                    result.map_err(Failure::from)
+                }
+                (None, Some(reading_results)) => {
+                    session = None;
+                    Err(Failure::timed_out(timeout, had_session, reading_results))
+                }
+                (None, None) => {
+                    session = None;
+                    Err("客户端已停止等待。会话已断开，执行结果可能未知".into())
+                }
             };
-            if let (Ok(outcome), Some(Session::Mysql(conn))) = (&mut result, &session)
-                && let Some(flags) = mysql_status(conn)
-            {
+            let mysql_status = match &session {
+                Some(Session::Mysql(conn, _)) => mysql_status(conn),
+                _ => None,
+            };
+            if let (Ok(outcome), Some(flags)) = (&mut result, mysql_status) {
                 outcome.transaction = Some(flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS));
                 outcome.autocommit = Some(flags.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT));
             }
             let connected = session.is_some();
             *saved = session;
-            output.send(Update::Finished { result, connected });
+            output.send(Update::Finished {
+                result,
+                connected,
+                mysql_status: recovered_status,
+            });
         });
         Pending {
             id: self.id,
             cancel: Some(cancel),
         }
     }
+}
+
+struct MysqlCancelTarget {
+    opts: Opts,
+    server_uuid: String,
+    connection_id: u32,
+}
+
+async fn finish_mysql_after_timeout(
+    target: MysqlCancelTarget,
+    mut running: impl Future<Output = Result<Outcome>> + Unpin,
+) -> Option<Result<Outcome>> {
+    with_timeout(Duration::from_secs(5), async {
+        let control = async {
+            let mut conn =
+                Conn::new(OptsBuilder::from_opts(target.opts).db_name(None::<String>)).await?;
+            let server_uuid: Option<String> = conn.query_first("SELECT @@server_uuid").await?;
+            ensure!(
+                server_uuid.as_deref() == Some(target.server_uuid.as_str()),
+                "取消连接指向了不同的 MySQL 实例"
+            );
+            Ok::<_, anyhow::Error>(conn)
+        };
+        let mut control = tokio::select! {
+            biased;
+            result = &mut running => return result,
+            connection = control => match connection {
+                Ok(conn) => conn,
+                Err(_) => return running.await,
+            },
+        };
+        // Keep the original response alive and wait for the control request before reusing it.
+        let kill = control.query_drop(format!("KILL QUERY {}", target.connection_id));
+        let (result, _) = tokio::join!(running, kill);
+        result
+    })
+    .await
+    .ok()
 }
 
 fn fatal(error: &anyhow::Error) -> bool {
@@ -363,7 +540,7 @@ fn fatal(error: &anyhow::Error) -> bool {
 }
 
 enum Session {
-    Mysql(Box<Conn>),
+    Mysql(Box<Conn>, Option<String>),
     Redis(RedisSession),
 }
 
@@ -393,7 +570,17 @@ impl Session {
                         .await?;
                 }
                 connection.query_drop("SET SESSION autocommit = 0").await?;
-                Ok(Self::Mysql(Box::new(connection)))
+                let server_uuid = match connection
+                    .query_first::<(u32, String), _>("SELECT CONNECTION_ID(), @@server_uuid")
+                    .await
+                {
+                    Ok(identity) => identity
+                        .filter(|(id, _)| *id == connection.id())
+                        .map(|(_, uuid)| uuid),
+                    Err(mysql_async::Error::Server(error)) if error.code == 1193 => None,
+                    Err(error) => return Err(error.into()),
+                };
+                Ok(Self::Mysql(Box::new(connection), server_uuid))
             }
             Driver::Redis => Ok(Self::Redis(RedisSession::connect(profile, password).await?)),
         }
@@ -407,9 +594,11 @@ impl Session {
         output: &Output,
     ) -> Result<Outcome> {
         match (self, action) {
-            (Self::Mysql(conn), Action::Objects) => mysql_objects(conn).await,
-            (Self::Mysql(conn), Action::Structure(object)) => mysql_structure(conn, &object).await,
-            (Self::Mysql(conn), Action::Preview(object, after)) => {
+            (Self::Mysql(conn, _), Action::Objects) => mysql_objects(conn).await,
+            (Self::Mysql(conn, _), Action::Structure(object)) => {
+                mysql_structure(conn, &object).await
+            }
+            (Self::Mysql(conn, _), Action::Preview(object, after)) => {
                 mysql_preview(
                     conn,
                     &object,
@@ -420,14 +609,14 @@ impl Session {
                 )
                 .await
             }
-            (Self::Mysql(conn), Action::EditCells(target, changes)) => {
+            (Self::Mysql(conn, _), Action::EditCells(target, changes)) => {
                 ensure!(!profile.read_only, "客户端只读，已阻止执行");
                 mysql_edit::apply(conn, &target, &changes).await
             }
-            (Self::Mysql(conn), Action::Transaction(action)) => {
+            (Self::Mysql(conn, _), Action::Transaction(action)) => {
                 mysql_transaction(conn, action).await
             }
-            (Self::Mysql(conn), Action::Sql(sql)) => {
+            (Self::Mysql(conn, _), Action::Sql(sql)) => {
                 let sql = query::single_sql(&sql)?;
                 ensure!(
                     !profile.read_only || query::sql_read_only(sql),
@@ -452,7 +641,7 @@ impl Session {
                 }
                 Ok(outcome)
             }
-            (Self::Mysql(conn), Action::CompleteColumns(object)) => {
+            (Self::Mysql(conn, _), Action::CompleteColumns(object)) => {
                 let columns: Vec<String> = conn.exec(
                     "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION",
                     (&object.schema, &object.name)).await?;
@@ -670,25 +859,19 @@ async fn mysql_query(
     output.send(Update::Columns(columns));
     let limit = limit.max(1);
     let mut first_page = Vec::new();
-    let mut rows = Vec::new();
     let mut count = 0;
     while count < limit {
         let Some(row) = result.next().await? else {
             break;
         };
+        output.received_result();
         if let Some(edit) = &mut edit {
             edit.inspect(&row);
         }
         let row = mysql_row(row);
         first_page.push(row.clone());
-        rows.push(row);
+        output.send(Update::Rows(vec![row]));
         count += 1;
-        if rows.len() == 20 {
-            output.send(Update::Rows(std::mem::take(&mut rows)));
-        }
-    }
-    if !rows.is_empty() {
-        output.send(Update::Rows(rows));
     }
     let extra = if count == limit {
         result.next().await?
@@ -704,6 +887,7 @@ async fn mysql_query(
         }
         let mut next = Some(first_extra);
         while let Some(row) = next {
+            output.received_result();
             if count.is_multiple_of(limit) {
                 offsets.push(writer.stream_position()?);
             }
@@ -723,7 +907,11 @@ async fn mysql_query(
     } else {
         None
     };
-    // Drain any remaining result sets so subsequent statements retain the same session.
+    // Drain remaining sets without treating a progressing stream as idle.
+    while !result.is_empty() {
+        result.next().await?;
+        output.received_result();
+    }
     result.drop_result().await?;
     let edit_target = edit.and_then(mysql_edit::Projection::target);
     Ok(Outcome {

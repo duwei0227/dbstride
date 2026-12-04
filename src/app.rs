@@ -80,6 +80,7 @@ pub enum Click {
     Quit,
     FormField(usize),
     FormChoice { row: usize, option: usize },
+    TogglePassword(usize),
     Test,
     Save,
     Close,
@@ -88,7 +89,50 @@ pub enum Click {
     Raw,
     Detail(usize, usize),
     ScrollColumn(usize),
+    ScrollTrack(ScrollTrack),
     Suggestion(usize),
+}
+
+#[derive(Clone, Copy)]
+pub struct ScrollTrack {
+    pub area: Rect,
+    pub thumb_width: u16,
+    pub left: usize,
+    pub max_left: usize,
+}
+
+impl ScrollTrack {
+    fn travel(self) -> usize {
+        usize::from(self.area.width - self.thumb_width)
+    }
+
+    pub fn thumb(self) -> Rect {
+        let start = (self.left * self.travel() + self.max_left / 2) / self.max_left;
+        Rect::new(
+            self.area.x + start as u16,
+            self.area.y,
+            self.thumb_width,
+            self.area.height,
+        )
+    }
+
+    fn column_at(self, pointer: u16, grab_offset: u16) -> usize {
+        let start = usize::from(
+            pointer
+                .saturating_sub(self.area.x)
+                .saturating_sub(grab_offset),
+        );
+        let travel = self.travel();
+        (start.min(travel) * self.max_left + travel / 2) / travel
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScrollDrag {
+    track: ScrollTrack,
+    grab_offset: u16,
+    origin_pointer: u16,
+    origin_left: usize,
 }
 
 #[derive(Default)]
@@ -414,7 +458,7 @@ impl Default for View {
             autocommit: false,
             database: None,
             limit: 20,
-            timeout: 5,
+            timeout: query::DEFAULT_TIMEOUT,
             preview: None,
             more_keys: false,
             prefix: String::new(),
@@ -573,6 +617,7 @@ pub struct Form {
     pub seeds: String,
     pub ca: String,
     pub secret: Password,
+    pub password_visible: bool,
     pub remember: bool,
     pub cluster: bool,
     pub selected: usize,
@@ -603,7 +648,8 @@ impl Form {
                 .map(|path| path.display().to_string())
                 .unwrap_or_default(),
             secret: Password::default(),
-            remember: profile.credential_ref.is_some(),
+            password_visible: false,
+            remember: profile.password.is_some() || profile.credential_ref.is_some(),
             cluster: profile.cluster(),
             profile,
             selected: 0,
@@ -644,6 +690,7 @@ impl Form {
             Field::Seeds => self.seeds.clone(),
             Field::Database => self.profile.database.clone(),
             Field::Username => self.profile.username.clone(),
+            Field::Password if self.password_visible => self.secret.to_string(),
             Field::Password => "•".repeat(self.secret.chars().count()),
             Field::Ca => self.ca.clone(),
             _ => String::new(),
@@ -657,7 +704,9 @@ impl Form {
             Field::Seeds => "host:port，用逗号分隔".into(),
             Field::Database if self.profile.driver == Driver::Redis => "默认 0".into(),
             Field::Password
-                if self.profile.credential_ref.is_some() || self.profile.password_env.is_some() =>
+                if self.profile.password.is_some()
+                    || self.profile.credential_ref.is_some()
+                    || self.profile.password_env.is_some() =>
             {
                 "留空保留原密码".into()
             }
@@ -708,7 +757,7 @@ impl Form {
     pub fn cursor_column(&self, field: Field, value: &str) -> usize {
         use unicode_width::UnicodeWidthStr;
         match field {
-            Field::Password => self.secret[..self.cursor].chars().count(),
+            Field::Password if !self.password_visible => self.secret[..self.cursor].chars().count(),
             _ => query::safe_text(value.get(..self.cursor).unwrap_or(value), false).width(),
         }
     }
@@ -874,6 +923,7 @@ pub struct App {
     pub notice: String,
     pub exit: bool,
     last_cell_click: Option<(usize, usize, Instant)>,
+    scroll_drag: Option<ScrollDrag>,
 }
 
 impl App {
@@ -896,6 +946,7 @@ impl App {
             notice: String::new(),
             exit: false,
             last_cell_click: None,
+            scroll_drag: None,
         };
         if let Some(name) = initial {
             anyhow::ensure!(
@@ -1082,7 +1133,11 @@ impl App {
                         view.job_result(&job.purpose).grid.rows.extend(rows);
                     }
                 }
-                Update::Finished { result, connected } => {
+                Update::Finished {
+                    result,
+                    connected,
+                    mysql_status,
+                } => {
                     let job = self.job.take().unwrap();
                     let next =
                         if matches!(job.purpose, Purpose::Sql(_)) && connected && result.is_ok() {
@@ -1090,6 +1145,17 @@ impl App {
                         } else {
                             None
                         };
+                    if let Some(flags) = mysql_status
+                        && let Some(view) = self.views.get_mut(&job.owner)
+                    {
+                        use mysql_async::consts::StatusFlags;
+                        let transaction = flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS);
+                        if view.transaction && !transaction {
+                            view.settle_receipts(ReceiptState::Unknown);
+                        }
+                        view.transaction = transaction;
+                        view.autocommit = flags.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT);
+                    }
                     self.finish(job, result, connected);
                     if let Some(owner) = next {
                         self.run_next_sql(owner);
@@ -2054,34 +2120,21 @@ impl App {
                 .iter()
                 .position(|profile| profile.name == name)
         });
-        let old_ref = index.and_then(|index| proposed.connections[index].credential_ref.clone());
+        let mut session_password = None;
         if !form.secret.is_empty() {
             profile.password_env = None;
-        }
-        let mut new_ref = None;
-        if form.remember && !form.secret.is_empty() {
-            let reference = uuid::Uuid::new_v4().to_string();
-            profile.credential_ref = Some(reference.clone());
-            new_ref = Some(reference);
+            profile.credential_ref = None;
+            profile.password = form.remember.then(|| form.secret.clone());
         } else if !form.remember {
             profile.credential_ref = None;
+            session_password = profile.password.take();
         }
         if let Some(index) = index {
             proposed.connections[index] = profile.clone();
         } else {
             proposed.connections.push(profile.clone());
         }
-        proposed.validate()?;
-        let old_ref = old_ref
-            .as_deref()
-            .filter(|reference| Some(*reference) != profile.credential_ref.as_deref());
-        self.persist_config(
-            &proposed,
-            old_ref,
-            new_ref
-                .as_deref()
-                .map(|reference| (reference, form.secret.as_str())),
-        )?;
+        self.persist_config(&proposed)?;
         self.config = proposed;
         if let Some(original) = original {
             self.worker.forget(original);
@@ -2103,48 +2156,31 @@ impl App {
                 self.secrets.insert(profile.name.clone(), secret);
             }
         }
-        if profile.credential_ref.is_some() || profile.password_env.is_some() {
+        if profile.password.is_some()
+            || profile.credential_ref.is_some()
+            || profile.password_env.is_some()
+        {
             self.secrets.remove(&profile.name);
-        } else if !form.secret.is_empty() {
-            self.secrets
-                .insert(profile.name.clone(), std::mem::take(&mut form.secret));
+        } else {
+            if !form.secret.is_empty() {
+                session_password = Some(std::mem::take(&mut form.secret));
+            }
+            if let Some(password) = session_password {
+                self.secrets.insert(profile.name.clone(), password);
+            }
         }
         self.select_profile(&profile.name, false);
         self.notice = "配置已保存，按 F4 连接".into();
         Ok(())
     }
 
-    fn persist_config(
-        &self,
-        proposed: &Config,
-        old: Option<&str>,
-        new: Option<(&str, &str)>,
-    ) -> anyhow::Result<()> {
-        proposed.validate()?;
+    fn persist_config(&self, proposed: &Config) -> anyhow::Result<()> {
         let _lock = config::lock(&self.path)?;
         anyhow::ensure!(
             config::load(&self.path)? == self.config,
             "配置已在外部更改，请重新启动后再保存"
         );
-        if let Some((reference, password)) = new {
-            config::store_password(reference, password)?;
-        }
-        let backup = match old.map(config::take_password).transpose() {
-            Ok(backup) => backup.flatten(),
-            Err(error) => return Err(remove_new_credential(new, error)),
-        };
-        if let Err(error) = config::save(&self.path, proposed) {
-            let restore = old
-                .zip(backup.as_ref())
-                .map(|(reference, password)| config::store_password(reference, password))
-                .transpose();
-            let error = match restore {
-                Ok(_) => error,
-                Err(restore) => error.context(format!("恢复旧凭据失败 · {restore:#}")),
-            };
-            return Err(remove_new_credential(new, error));
-        }
-        Ok(())
+        config::save(&self.path, proposed)
     }
 
     fn test_form(&mut self, form: &mut Form) {
@@ -2267,10 +2303,11 @@ impl App {
                 {
                     item.credential_ref = None;
                     item.password_env = None;
+                    item.password = None;
                 }
             }
         }
-        self.persist_config(&proposed, profile.credential_ref.as_deref(), None)?;
+        self.persist_config(&proposed)?;
         self.config = proposed;
         self.secrets.remove(&profile.name);
         if matches!(target, Confirmation::Remove) {
@@ -2293,6 +2330,11 @@ impl App {
             "凭据已清除"
         }
         .into();
+        if let Some(reference) = &profile.credential_ref
+            && config::clear_password(reference).is_err()
+        {
+            self.notice.push_str(" · 旧系统凭据清理失败");
+        }
         Ok(())
     }
 
@@ -2341,15 +2383,26 @@ impl App {
                     .map(|(_, action)| action.clone());
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
-                        if let Some(action) = hit {
-                            self.click(action);
+                        self.scroll_drag = None;
+                        match hit {
+                            Some(Click::ScrollTrack(track)) => {
+                                self.start_scroll_drag(track, mouse.column);
+                            }
+                            Some(action) => self.click(action),
+                            None => {}
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) if self.modal.is_none() => {
-                        if let Some(action @ Click::ScrollColumn(_)) = hit {
-                            self.click(action);
+                        if let Some(drag) = self.scroll_drag {
+                            let col = if mouse.column == drag.origin_pointer {
+                                drag.origin_left
+                            } else {
+                                drag.track.column_at(mouse.column, drag.grab_offset)
+                            };
+                            self.scroll_to_column(col);
                         }
                     }
+                    MouseEventKind::Up(MouseButton::Left) => self.scroll_drag = None,
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                         let dy = if mouse.kind == MouseEventKind::ScrollUp {
                             -3
@@ -2375,8 +2428,14 @@ impl App {
                             }
                         } else if matches!(hit, Some(Click::Sidebar(_))) {
                             self.sidebar_move(dy);
-                        } else if matches!(hit, Some(Click::Detail(_, _) | Click::ScrollColumn(_)))
-                        {
+                        } else if matches!(
+                            hit,
+                            Some(
+                                Click::Detail(_, _)
+                                    | Click::ScrollColumn(_)
+                                    | Click::ScrollTrack(_)
+                            )
+                        ) {
                             self.move_results(
                                 if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                                     0
@@ -2395,7 +2454,11 @@ impl App {
                         if self.modal.is_none()
                             && matches!(
                                 hit,
-                                Some(Click::Detail(_, _) | Click::ScrollColumn(_))
+                                Some(
+                                    Click::Detail(_, _)
+                                        | Click::ScrollColumn(_)
+                                        | Click::ScrollTrack(_)
+                                )
                             ) =>
                     {
                         self.move_results(
@@ -2410,7 +2473,46 @@ impl App {
                     _ => {}
                 }
             }
+            Input::Resize(..) => self.scroll_drag = None,
             _ => {}
+        }
+    }
+
+    fn start_scroll_drag(&mut self, track: ScrollTrack, pointer: u16) {
+        if self.modal.is_some()
+            || self
+                .view()
+                .is_some_and(|view| view.shown_result().edits.inline.is_some())
+        {
+            return;
+        }
+        let thumb = track.thumb();
+        let (grab_offset, left) = if (thumb.x..thumb.right()).contains(&pointer) {
+            (pointer - thumb.x, track.left)
+        } else {
+            let grab_offset = track.thumb_width / 2;
+            (grab_offset, track.column_at(pointer, grab_offset))
+        };
+        self.scroll_drag = Some(ScrollDrag {
+            track,
+            grab_offset,
+            origin_pointer: pointer,
+            origin_left: left,
+        });
+        self.scroll_to_column(left);
+    }
+
+    fn scroll_to_column(&mut self, col: usize) {
+        if let Some(view) = self.view_mut()
+            && view.shown_result().edits.inline.is_none()
+        {
+            let cursor = &mut view.shown_result_mut().cursor;
+            if cursor.left != col {
+                cursor.left = col;
+                cursor.col = col;
+            }
+            self.last_cell_click = None;
+            self.focus = Focus::Results;
         }
     }
 
@@ -2459,6 +2561,7 @@ impl App {
 
     fn key(&mut self, key: KeyEvent) {
         self.last_cell_click = None;
+        self.scroll_drag = None;
         if key.code == KeyCode::F(10)
             || (key.code == KeyCode::Char('c')
                 && key.modifiers == KeyModifiers::CONTROL
@@ -2919,6 +3022,12 @@ impl App {
                         form.choose(field, option);
                     }
                 }
+                Click::TogglePassword(row) => {
+                    if let Some(Modal::Form(form)) = &mut self.modal {
+                        form.select(row);
+                        form.password_visible = !form.password_visible;
+                    }
+                }
                 Click::ManageItem(index) => {
                     self.modal = None;
                     self.execute_manage(index);
@@ -3158,27 +3267,10 @@ impl App {
                     self.open_detail(row, col);
                 }
             }
-            Click::ScrollColumn(col) => {
-                if let Some(view) = self.view_mut() {
-                    let result = view.shown_result_mut();
-                    result.cursor.left = col;
-                    result.cursor.col = col;
-                    self.focus = Focus::Results;
-                }
-            }
+            Click::ScrollColumn(col) => self.scroll_to_column(col),
             Click::Suggestion(index) => self.accept(index),
             _ => {}
         }
-    }
-}
-
-fn remove_new_credential(new: Option<(&str, &str)>, error: anyhow::Error) -> anyhow::Error {
-    match new
-        .map(|(reference, _)| config::clear_password(reference))
-        .transpose()
-    {
-        Ok(_) => error,
-        Err(cleanup) => error.context(format!("回滚新凭据失败 · {cleanup:#}")),
     }
 }
 
@@ -3348,6 +3440,75 @@ mod form_tests {
     use super::*;
 
     #[test]
+    fn form_persists_password_only_while_remember_is_enabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("connections.toml");
+        let mut app = App::new(Config::default(), path.clone(), None).unwrap();
+        let mut form = Form::new(None);
+        form.profile.name = "local".into();
+        form.secret = Password::new("example-secret".into());
+        app.save_form(&mut form).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("example-secret")
+        );
+        assert_eq!(app.secrets["local"].as_str(), "example-secret");
+
+        let mut form = Form::new(app.profile());
+        form.remember = true;
+        form.secret = Password::new("example-secret".into());
+        app.save_form(&mut form).unwrap();
+        let saved = config::load(&path).unwrap();
+        let password = config::password(&saved.connections[0]).unwrap().unwrap();
+        assert_eq!(password.as_str(), "example-secret");
+        assert!(!app.secrets.contains_key("local"));
+
+        let mut form = Form::new(app.profile());
+        assert!(form.remember);
+        app.save_form(&mut form).unwrap();
+        assert_eq!(config::load(&path).unwrap(), saved);
+        form.remember = false;
+        app.save_form(&mut form).unwrap();
+        assert_eq!(app.secrets["local"].as_str(), "example-secret");
+        assert!(
+            config::load(&path).unwrap().connections[0]
+                .password
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn entering_a_replacement_for_a_legacy_password_needs_no_system_credential() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("connections.toml");
+        let saved =
+            config::parse("[[connections]]\nname='local'\ncredential_ref='legacy'").unwrap();
+        config::save(&path, &saved).unwrap();
+        let mut app = App::new(saved, path.clone(), None).unwrap();
+        let mut form = Form::new(app.config.connections.first());
+        assert!(form.remember);
+        form.secret = Password::new("replacement".into());
+        app.save_form(&mut form).unwrap();
+        let reloaded = config::load(&path).unwrap();
+        assert!(reloaded.connections[0].credential_ref.is_none());
+        assert_eq!(
+            config::password(&reloaded.connections[0])
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "replacement"
+        );
+
+        app.confirm(Confirmation::Credentials).unwrap();
+        assert!(
+            config::password(&config::load(&path).unwrap().connections[0])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn enter_on_database_choice_switches_driver_without_saving() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("connections.toml");
@@ -3361,6 +3522,72 @@ mod form_tests {
             matches!(&app.modal, Some(Modal::Form(form)) if form.profile.driver == Driver::Redis)
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn clicking_the_password_eye_reveals_and_hides_the_input() {
+        use crossterm::event::MouseEvent;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("connections.toml");
+        let mut app = App::new(Config::default(), path, None).unwrap();
+        let mut form = Form::new(None);
+        let row = form
+            .fields()
+            .iter()
+            .position(|field| matches!(field, Field::Password))
+            .unwrap();
+        form.select(row);
+        form.paste("測試".into());
+        form.input(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.modal = Some(Modal::Form(Box::new(form)));
+        let mut terminal = Terminal::new(TestBackend::new(70, 24)).unwrap();
+
+        for visible in [false, true, false] {
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let eye = app
+                .hits
+                .iter()
+                .find_map(|(area, click)| {
+                    matches!(click, Click::TogglePassword(index) if *index == row).then_some(*area)
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(eye.x + 1, eye.y)].symbol(), "👁️");
+            let row_area = app
+                .hits
+                .iter()
+                .find_map(|(area, click)| {
+                    matches!(click, Click::FormField(index) if *index == row).then_some(*area)
+                })
+                .unwrap();
+            let input_start = (row_area.x..eye.x)
+                .find(|&x| buffer[(x, eye.y)].symbol() == "[")
+                .unwrap()
+                + 1;
+            assert_eq!(
+                buffer[(input_start, eye.y)].symbol(),
+                if visible { "測" } else { "•" }
+            );
+            let Some(Modal::Form(form)) = &app.modal else {
+                panic!("expected the connection form");
+            };
+            let value = form.value(Field::Password);
+            assert_eq!(
+                form.cursor_column(Field::Password, &value),
+                if visible { 2 } else { 1 }
+            );
+
+            app.on_event(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: eye.x,
+                row: eye.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
     }
 
     #[test]

@@ -3,7 +3,8 @@ use std::borrow::Cow;
 use unicode_width::UnicodeWidthChar;
 
 pub const LIMITS: [usize; 4] = [20, 50, 100, 200];
-pub const TIMEOUTS: [u64; 3] = [1, 5, 30];
+pub const DEFAULT_TIMEOUT: u64 = 30;
+pub const TIMEOUTS: [u64; 6] = [1, 5, DEFAULT_TIMEOUT, 60, 120, 300];
 
 fn sql_chars(sql: &str, mut visit: impl FnMut(usize, char)) {
     let mut chars = sql.char_indices().peekable();

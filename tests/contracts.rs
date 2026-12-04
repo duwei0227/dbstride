@@ -42,15 +42,53 @@ fn redis_arguments_preserve_empty_strings_and_spaces() {
 }
 
 #[test]
-fn configuration_rejects_plaintext_credentials_and_duplicate_profiles() {
-    let error = config::parse("[[connections]]\nname='a'\npassword='plaintext'").unwrap_err();
-    assert!(!error.to_string().contains("plaintext"));
+fn configuration_rejects_conflicting_password_sources_and_duplicate_profiles() {
+    for other_source in ["password_env='DB_PASSWORD'", "credential_ref='legacy'"] {
+        let source =
+            format!("[[connections]]\nname='a'\npassword='example-secret'\n{other_source}");
+        let error = config::parse(&source).unwrap_err();
+        assert!(format!("{error:#}").contains("只能设置一种密码来源"));
+        assert!(!format!("{error:#}").contains("example-secret"));
+    }
     assert!(config::parse("[[connections]]\nname='a'\n[[connections]]\nname='a'").is_err());
     assert!(
         config::parse(
             "[[connections]]\nname='a'\ndriver='redis'\nseeds=['127.0.0.1:6379']\ndatabase='1'"
         )
         .is_err()
+    );
+}
+
+#[test]
+fn configuration_round_trips_plaintext_password_in_a_private_file() {
+    let password = "example-$ecret\\\"中文";
+    let source = format!("[[connections]]\nname='local'\npassword='{password}'");
+    let profiles = config::parse(&source).unwrap();
+    assert!(!format!("{profiles:?}").contains("example-$ecret"));
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("connections.toml");
+    std::fs::write(&path, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    config::save(&path, &profiles).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("password ="));
+    assert!(saved.contains("example-$ecret"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let reloaded = config::load(&path).unwrap();
+    assert_eq!(
+        config::password(&reloaded.connections[0])
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        password
     );
 }
 

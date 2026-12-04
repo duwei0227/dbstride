@@ -1,6 +1,6 @@
 use crate::app::{
     App, CellEditor, Click, Confirmation, Detail, Field, Focus, Form, Modal, QueryResult,
-    ReceiptState, SidebarItem, View,
+    ReceiptState, ScrollTrack, SidebarItem, View,
 };
 use dbstride::{
     config::{Driver, seed_address},
@@ -23,9 +23,10 @@ const DIM: Color = Color::Gray;
 const INPUT_BACKGROUND: Color = Color::Indexed(236);
 const RESULT_HEADER: Style = Style::new()
     .fg(ACCENT)
-    .bg(INPUT_BACKGROUND)
+    .bg(Color::Indexed(238))
     .add_modifier(Modifier::BOLD);
 const RESULT_STRIPE: Style = Style::new().fg(Color::White).bg(Color::Indexed(235));
+const RESULT_GRID_LINE: Style = Style::new().fg(Color::Indexed(244)).bg(Color::Reset);
 const SELECTED: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
 const AMBER: Color = Color::Indexed(214);
 const PENDING_CELL: Style = Style::new().fg(AMBER).add_modifier(Modifier::BOLD);
@@ -403,7 +404,9 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         left,
     );
     let limit = app.view().map_or(20, |view| view.limit);
-    let timeout = app.view().map_or(5, |view| view.timeout);
+    let timeout = app
+        .view()
+        .map_or(query::DEFAULT_TIMEOUT, |view| view.timeout);
     let left = button_right(
         frame,
         controls,
@@ -544,9 +547,17 @@ fn draw_results(
         || !result.edits.applied.is_empty()
         || !result.edits.status.is_empty()
         || (result.edits.target.is_some() && !result.grid.rows.is_empty());
+    let reading_results = result.running
+        && !view.script.tabs.is_empty()
+        && !result.grid.rows.is_empty()
+        && inside.height >= 4 + u16::from(edit_status);
     let has_footer = result.error.is_none()
         && (!edit_status || inside.height >= 4)
-        && (view.preview.is_some() || view.more_keys || result.truncated || result.pages.is_some());
+        && (reading_results
+            || view.preview.is_some()
+            || view.more_keys
+            || result.truncated
+            || result.pages.is_some());
     let result_ready = if view.script.tabs.is_empty() {
         ready
     } else {
@@ -623,7 +634,9 @@ fn draw_results(
                 hits,
             );
         }
-        let mut label = if let Some(total) = cached {
+        let mut label = if reading_results {
+            "仍在读取后续结果…".into()
+        } else if let Some(total) = cached {
             let current = result.page_index + 1;
             let label = format!("第 {current} / {total} 页");
             if label.width() <= usize::from(left.width) {
@@ -657,9 +670,12 @@ fn draw_results(
         .as_ref()
         .is_some_and(|receipt| receipt.state == ReceiptState::Pending);
     if let Some(error) = &result.error {
-        let (error_area, partial) = if !result.grid.rows.is_empty() && body.height >= 5 {
-            let [error, grid] =
-                Layout::vertical([Constraint::Length(3), Constraint::Min(2)]).areas(body);
+        let (error_area, partial) = if !result.grid.rows.is_empty() && body.height >= 3 {
+            let [error, grid] = Layout::vertical([
+                Constraint::Length((body.height - 2).min(3)),
+                Constraint::Min(2),
+            ])
+            .areas(body);
             (error, grid)
         } else {
             (body, Rect::default())
@@ -723,8 +739,11 @@ fn draw_results(
             body,
         );
     } else if result.grid.rows.is_empty() {
-        let [header, empty] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(body);
+        let [header, empty] = Layout::vertical([
+            Constraint::Length(body.height.saturating_sub(1).clamp(1, 4)),
+            Constraint::Min(0),
+        ])
+        .areas(body);
         draw_grid(frame, result, header, focused, hits);
         let message = if result_ready {
             "没有匹配的数据"
@@ -938,6 +957,97 @@ fn draw_edit_status(
     );
 }
 
+struct ResultTableLayout {
+    inner: Rect,
+    header_height: u16,
+    row_spacing: u16,
+}
+
+impl ResultTableLayout {
+    fn new(area: Rect, has_rows: bool) -> Self {
+        let bordered = area.width >= 5 && area.height >= if has_rows { 5 } else { 3 };
+        let row_spacing = u16::from(bordered);
+        let inner = area.inner(ratatui::layout::Margin::new(row_spacing, row_spacing));
+        let header_height = inner
+            .height
+            .saturating_sub(u16::from(has_rows) * (1 + row_spacing))
+            .clamp(1, 2);
+        Self {
+            inner,
+            header_height,
+            row_spacing,
+        }
+    }
+
+    fn visible_rows(&self) -> usize {
+        usize::from(self.inner.height.saturating_sub(self.header_height) / (1 + self.row_spacing))
+    }
+
+    fn row_y(&self, index: u16) -> u16 {
+        self.inner.y + self.header_height + self.row_spacing + index * (1 + self.row_spacing)
+    }
+
+    fn render(
+        &self,
+        frame: &mut Frame,
+        widths: &[u16],
+        header: TableRow<'_>,
+        rows: Vec<TableRow<'_>>,
+    ) {
+        let inner = Rect {
+            width: widths.iter().sum::<u16>() + widths.len().saturating_sub(1) as u16,
+            height: self
+                .inner
+                .height
+                .min(self.header_height + rows.len() as u16 * (1 + self.row_spacing)),
+            ..self.inner
+        };
+        frame.render_widget(
+            Table::new(
+                rows.into_iter().map(|row| row.top_margin(self.row_spacing)),
+                widths.iter().copied().map(Constraint::Length),
+            )
+            .header(header.height(self.header_height).style(RESULT_HEADER))
+            .column_spacing(1),
+            inner,
+        );
+        if self.row_spacing > 0 {
+            draw_result_grid_lines(frame, inner, widths, self.header_height);
+        }
+    }
+}
+
+fn draw_result_grid_lines(frame: &mut Frame, inner: Rect, widths: &[u16], header_height: u16) {
+    let left = inner.x - 1;
+    let runs: Vec<_> = widths
+        .iter()
+        .map(|&width| "─".repeat(usize::from(width)))
+        .collect();
+    let top = format!("┌{}┐", runs.join("┬"));
+    let divider = format!("├{}┤", runs.join("┼"));
+    let bottom = format!("└{}┘", runs.join("┴"));
+    let edges: Vec<_> = std::iter::once(left)
+        .chain(widths.iter().scan(inner.x, |x, width| {
+            let edge = *x + width;
+            *x = edge + 1;
+            Some(edge)
+        }))
+        .collect();
+    let buffer = frame.buffer_mut();
+    buffer.set_string(left, inner.y - 1, top, RESULT_GRID_LINE);
+    let first_divider = inner.y + header_height;
+    for y in inner.y..inner.bottom() {
+        if y >= first_divider && (y - first_divider) % 2 == 0 {
+            buffer.set_string(left, y, &divider, RESULT_GRID_LINE);
+        } else {
+            for &x in &edges {
+                buffer.set_string(x, y, "│", RESULT_GRID_LINE);
+            }
+        }
+    }
+    buffer.set_string(left, inner.bottom(), bottom, RESULT_GRID_LINE);
+}
+
 fn draw_scalar(
     frame: &mut Frame,
     result: &mut QueryResult,
@@ -945,19 +1055,19 @@ fn draw_scalar(
     focused: bool,
     hits: &mut Hits,
 ) {
-    if area.is_empty() {
+    if area.is_empty() || area.width < 3 {
         return;
     }
+    let table = ResultTableLayout::new(area, true);
     let grid = &result.grid;
     let value = grid.rows[0]
         .first()
         .and_then(Option::as_deref)
         .unwrap_or("NULL");
     let field_width =
-        (grid.columns[0].width().clamp(10, 24) as u16).min(area.width.saturating_sub(1) / 2);
+        (grid.columns[0].width().clamp(10, 24) as u16).min((table.inner.width - 1) / 2);
     let value_width = (query::preview(value, 26).width().clamp(8, 26) as u16)
-        .min(area.width.saturating_sub(field_width + 1));
-    let header = TableRow::new(["字段", "值"]).style(RESULT_HEADER);
+        .min(table.inner.width - field_width - 1);
     let value_style = if focused {
         SELECTED
     } else {
@@ -967,22 +1077,21 @@ fn draw_scalar(
         Cell::from(query::preview(&grid.columns[0], usize::from(field_width))),
         Cell::from(query::preview(value, usize::from(value_width))).style(value_style),
     ]);
-    frame.render_widget(
-        Table::new(
-            [row],
-            [
-                Constraint::Length(field_width),
-                Constraint::Length(value_width),
-            ],
-        )
-        .header(header)
-        .column_spacing(1),
-        area,
+    table.render(
+        frame,
+        &[field_width, value_width],
+        TableRow::new(["字段", "值"]),
+        vec![row],
     );
-    if area.height >= 2 {
+    if table.visible_rows() > 0 {
         result.cursor.cell_width = usize::from(value_width);
         hits.push((
-            Rect::new(area.x + field_width + 1, area.y + 1, value_width, 1),
+            Rect::new(
+                table.inner.x + field_width + 1,
+                table.row_y(0),
+                value_width,
+                1,
+            ),
             Click::Detail(0, 0),
         ));
     }
@@ -1017,14 +1126,9 @@ fn draw_grid(
             heading.width().max(width).clamp(4, 26) as u16
         })
         .collect::<Vec<_>>();
-    let overflow = widths.iter().copied().map(usize::from).sum::<usize>() + widths.len() - 1
-        > usize::from(area.width);
-    let [area, scrollbar] = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(u16::from(overflow && area.width >= 3 && area.height >= 2)),
-    ])
-    .areas(area);
-    let mut remaining = area.width;
+    let has_rows = !grid.rows.is_empty();
+    let viewport_width = ResultTableLayout::new(area, has_rows).inner.width;
+    let mut remaining = viewport_width;
     let fitting = widths
         .iter()
         .rev()
@@ -1035,12 +1139,20 @@ fn draw_grid(
         })
         .count();
     let max_left = widths.len() - fitting.max(1);
+    let scrollbar_height = if max_left > 0 && has_rows && area.width >= 4 && area.height >= 6 {
+        if area.height >= 7 { 2 } else { 1 }
+    } else {
+        0
+    };
+    let [area, scrollbar] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(scrollbar_height)]).areas(area);
+    let table = ResultTableLayout::new(area, has_rows);
     cursor.row = cursor.row.min(grid.rows.len().saturating_sub(1));
     cursor.col = cursor.col.min(grid.columns.len() - 1);
-    cursor.height = usize::from(area.height.saturating_sub(1)).max(1);
+    cursor.height = table.visible_rows().max(1);
     cursor.left = cursor.left.min(cursor.col).min(max_left);
     let count = loop {
-        let count = column_layout(&widths[cursor.left..], area.width).len();
+        let count = column_layout(&widths[cursor.left..], table.inner.width).len();
         if cursor.left + count > cursor.col || cursor.left >= cursor.col {
             break count;
         }
@@ -1048,7 +1160,7 @@ fn draw_grid(
     };
     cursor.columns = count.max(1);
     cursor.ensure_visible();
-    let layout = column_layout(&widths[cursor.left..], area.width);
+    let layout = column_layout(&widths[cursor.left..], table.inner.width);
     let header = grid
         .columns
         .iter()
@@ -1061,10 +1173,10 @@ fn draw_grid(
         .iter()
         .enumerate()
         .skip(cursor.top)
-        .take(cursor.height)
+        .take(table.visible_rows())
         .map(|(row, values)| {
-            let mut x = area.x;
-            let y = area.y + 1 + (row - cursor.top) as u16;
+            let mut x = table.inner.x;
+            let y = table.row_y((row - cursor.top) as u16);
             let cells = layout
                 .iter()
                 .enumerate()
@@ -1086,18 +1198,16 @@ fn draw_grid(
                     } else {
                         Style::default()
                     };
-                    if y < area.bottom() {
-                        hits.push((Rect::new(x, y, *width, 1), Click::Detail(row, column)));
-                        if selected {
-                            cursor.cell_width = usize::from(value_width);
-                        }
-                        if edits
-                            .inline
-                            .as_ref()
-                            .is_some_and(|editor| editor.row == row && editor.col == column)
-                        {
-                            inline_area = Rect::new(x + u16::from(pending), y, value_width, 1);
-                        }
+                    hits.push((Rect::new(x, y, *width, 1), Click::Detail(row, column)));
+                    if selected {
+                        cursor.cell_width = usize::from(value_width);
+                    }
+                    if edits
+                        .inline
+                        .as_ref()
+                        .is_some_and(|editor| editor.row == row && editor.col == column)
+                    {
+                        inline_area = Rect::new(x + u16::from(pending), y, value_width, 1);
                     }
                     x += width + 1;
                     let value = query::preview(value.unwrap_or("NULL"), usize::from(value_width));
@@ -1116,64 +1226,63 @@ fn draw_grid(
             TableRow::new(cells).style(style)
         })
         .collect::<Vec<_>>();
-    frame.render_widget(
-        Table::new(rows, layout.iter().copied().map(Constraint::Length))
-            .header(TableRow::new(header).style(RESULT_HEADER))
-            .column_spacing(1),
-        area,
-    );
+    table.render(frame, &layout, TableRow::new(header), rows);
     if let Some(editor) = &mut edits.inline
         && !inline_area.is_empty()
     {
         draw_cell_input(frame, editor, inline_area);
     }
     if !scrollbar.is_empty() {
-        draw_horizontal_scrollbar(frame, scrollbar, cursor, max_left, widths.len(), hits);
+        let content_width = widths
+            .iter()
+            .map(|&width| usize::from(width) + 1)
+            .sum::<usize>()
+            - 1;
+        draw_horizontal_scrollbar(
+            frame,
+            scrollbar,
+            cursor.left,
+            max_left,
+            (viewport_width, content_width),
+            hits,
+        );
     }
 }
 
 fn draw_horizontal_scrollbar(
     frame: &mut Frame,
     area: Rect,
-    cursor: &crate::app::Cursor,
+    left: usize,
     max_left: usize,
-    column_count: usize,
+    (viewport_width, content_width): (u16, usize),
     hits: &mut Hits,
 ) {
-    let track = usize::from(area.width - 2);
-    let thumb = (track * cursor.columns / column_count).clamp(1, track);
-    let travel = track - thumb;
-    let start = cursor.left * travel / max_left.max(1);
-    let mut spans = vec![Span::styled("◀", Style::default().fg(DIM))];
+    let track_width = area.width - 2;
+    let thumb_width = (usize::from(track_width) * usize::from(viewport_width) / content_width)
+        .clamp(
+            usize::from(2.min(track_width - 1)),
+            usize::from(track_width - 1),
+        );
+    let track = ScrollTrack {
+        area: Rect::new(area.x + 1, area.y, track_width, area.height),
+        thumb_width: thumb_width as u16,
+        left,
+        max_left,
+    };
+    let buffer = frame.buffer_mut();
+    buffer.set_style(area, Style::new().bg(INPUT_BACKGROUND));
+    buffer.set_style(track.thumb(), Style::new().bg(ACCENT));
     hits.push((
-        Rect::new(area.x, area.y, 1, 1),
-        Click::ScrollColumn(cursor.left.saturating_sub(1)),
+        Rect::new(area.x, area.y, 1, area.height),
+        Click::ScrollColumn(left.saturating_sub(1)),
     ));
-    for position in 0..track {
-        let in_thumb = (start..start + thumb).contains(&position);
-        let col = if in_thumb {
-            cursor.left
-        } else {
-            let position = position.saturating_sub(thumb / 2).min(travel);
-            (position * max_left + travel / 2) / travel.max(1)
-        };
-        let (symbol, color) = if in_thumb {
-            ("━", ACCENT)
-        } else {
-            ("─", DIM)
-        };
-        spans.push(Span::styled(symbol, Style::default().fg(color)));
-        hits.push((
-            Rect::new(area.x + 1 + position as u16, area.y, 1, 1),
-            Click::ScrollColumn(col),
-        ));
-    }
-    spans.push(Span::styled("▶", Style::default().fg(DIM)));
+    hits.push((track.area, Click::ScrollTrack(track)));
     hits.push((
-        Rect::new(area.right() - 1, area.y, 1, 1),
-        Click::ScrollColumn((cursor.left + 1).min(max_left)),
+        Rect::new(area.right() - 1, area.y, 1, area.height),
+        Click::ScrollColumn((left + 1).min(max_left)),
     ));
-    frame.render_widget(Line::from(spans), area);
+    buffer.set_string(area.x, area.y, "◀", Style::new().fg(DIM));
+    buffer.set_string(area.right() - 1, area.y, "▶", Style::new().fg(DIM));
 }
 
 fn column_layout(widths: &[u16], width: u16) -> Vec<u16> {
@@ -1362,7 +1471,7 @@ fn draw_form(frame: &mut Frame, form: &Form, busy: bool, hits: &mut Hits) {
             },
         );
         hits.push((row, Click::FormField(index)));
-        let value_area = right_of(row, label_width);
+        let mut value_area = right_of(row, label_width);
         if let Some(options) = field.choices() {
             let mut remaining = value_area;
             for (option, label) in options.into_iter().enumerate() {
@@ -1387,6 +1496,29 @@ fn draw_form(frame: &mut Frame, form: &Form, busy: bool, hits: &mut Hits) {
                 remaining = right_of(remaining, choice.width + 2);
             }
         } else {
+            if matches!(field, Field::Password) {
+                let label = if form.password_visible {
+                    "👁️ 隐藏"
+                } else {
+                    "👁️ 显示"
+                };
+                let label = if value_area.width >= label.width() as u16 + 6 {
+                    label
+                } else {
+                    "👁️"
+                };
+                if value_area.width >= label.width() as u16 + 6 {
+                    value_area = button_right(
+                        frame,
+                        value_area,
+                        label,
+                        true,
+                        form.password_visible,
+                        Click::TogglePassword(index),
+                        hits,
+                    );
+                }
+            }
             draw_form_input(frame, form, field, value_area, focused);
         }
     }
@@ -2190,32 +2322,106 @@ mod editor_tests {
         let mut app = test_app();
         app.view_mut().unwrap().result.grid = Grid {
             columns: (0..20).map(|index| format!("column_{index:02}")).collect(),
-            rows: vec![vec![Some("value".into()); 20]],
+            rows: vec![
+                (0..20)
+                    .map(|col| {
+                        Some(if col % 4 == 2 {
+                            "wider value".repeat(3)
+                        } else {
+                            "value".into()
+                        })
+                    })
+                    .collect(),
+            ],
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let shown = screen(&terminal);
         assert!(shown.contains("◀") && shown.contains("▶"));
         assert!(shown.contains("column_00") && !shown.contains("column_19"));
-        let track_end = app
+        let first_cell = app
             .hits
             .iter()
-            .filter_map(|(rect, action)| match action {
-                Click::ScrollColumn(column) => Some((column, rect)),
-                _ => None,
-            })
-            .max_by_key(|(column, _)| **column)
-            .unwrap()
-            .1;
-        app.on_event(Event::Mouse(MouseEvent {
-            kind: MouseEventKind::Drag(MouseButton::Left),
-            column: track_end.x,
-            row: track_end.y,
-            modifiers: KeyModifiers::NONE,
+            .find_map(|(rect, action)| matches!(action, Click::Detail(0, 0)).then_some(*rect))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(first_cell.right(), first_cell.y)].symbol(), "│");
+        assert_eq!(buffer[(first_cell.right(), first_cell.y - 1)].symbol(), "┼");
+        assert_eq!(buffer[(first_cell.right(), first_cell.y + 1)].symbol(), "┴");
+        assert!(!app.hits.iter().any(|(rect, action)| {
+            matches!(action, Click::Detail(..))
+                && rect.contains((first_cell.right(), first_cell.y).into())
         }));
-        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let get_track = |app: &App| {
+            app.hits
+                .iter()
+                .find_map(|(_, action)| match action {
+                    Click::ScrollTrack(track) => Some(*track),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let track = get_track(&app);
+        let thumb = track.thumb();
+        assert_eq!(thumb.height, 2);
+        assert_eq!(buffer[(thumb.x, thumb.bottom() - 1)].bg, ACCENT);
+        let send_mouse = |app: &mut App, kind, column, row| {
+            app.on_event(Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+        let grab = thumb.right() - 1;
+        send_mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            grab,
+            thumb.bottom() - 1,
+        );
+        assert_eq!(app.view().unwrap().result.cursor.left, 0);
+        let mut previous = 0;
+        for x in (grab..track.area.right())
+            .step_by(3)
+            .chain([track.area.right() - 1])
+        {
+            send_mouse(
+                &mut app,
+                MouseEventKind::Drag(MouseButton::Left),
+                x,
+                thumb.y - 1,
+            );
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let updated = get_track(&app);
+            assert_eq!(updated.thumb_width, track.thumb_width);
+            assert!(updated.left >= previous);
+            previous = updated.left;
+        }
+        assert_eq!(previous, track.max_left);
         let shown = screen(&terminal);
         assert!(shown.contains("column_19") && !shown.contains("column_00"));
+
+        send_mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            track.area.right() - 1,
+            thumb.y - 1,
+        );
+        send_mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            grab,
+            thumb.y,
+        );
+        assert_eq!(app.view().unwrap().result.cursor.left, track.max_left);
+        send_mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            track.area.x,
+            thumb.bottom() - 1,
+        );
+        assert_eq!(app.view().unwrap().result.cursor.left, 0);
     }
 
     #[test]
@@ -2506,6 +2712,24 @@ mod editor_tests {
         let shown = screen(&terminal);
         assert!(shown.contains("Database") && shown.contains("sys"));
         assert!(!shown.contains("2 行"));
+        let first_cell = app
+            .hits
+            .iter()
+            .find_map(|(rect, action)| matches!(action, Click::Detail(0, 0)).then_some(*rect))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let title = &buffer[(first_cell.x, first_cell.y - 3)];
+        assert_eq!(title.symbol(), "D");
+        assert!(title.modifier.contains(Modifier::BOLD));
+        let padding = &buffer[(first_cell.x, first_cell.y - 2)];
+        assert_eq!(padding.symbol(), " ");
+        assert_eq!(padding.bg, title.bg);
+        assert_eq!(buffer[(first_cell.x - 1, first_cell.y - 4)].symbol(), "┌");
+        assert_eq!(buffer[(first_cell.x, first_cell.y - 1)].symbol(), "─");
+        assert_eq!(buffer[(first_cell.x, first_cell.y)].symbol(), "a");
+        assert_eq!(buffer[(first_cell.x - 1, first_cell.y + 1)].symbol(), "├");
+        assert_eq!(buffer[(first_cell.x, first_cell.y + 2)].symbol(), "s");
+        assert_eq!(buffer[(first_cell.x - 1, first_cell.y + 3)].symbol(), "└");
 
         let view = app.view_mut().unwrap();
         view.result.grid.columns = vec!["user_count".into()];

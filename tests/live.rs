@@ -5,6 +5,7 @@ use dbstride::{
         Action, CellChange, EditResult, Failure, Grid, Object, Outcome, TransactionAction, Update,
         Worker,
     },
+    query::DEFAULT_TIMEOUT,
 };
 use mysql_async::{Conn, OptsBuilder, SslOpts, prelude::Queryable};
 use std::{env, time::Duration};
@@ -40,7 +41,9 @@ fn collect(worker: &Worker, id: u64) -> Reply {
         match event.update {
             Update::Columns(columns) => grid.columns = columns,
             Update::Rows(rows) => grid.rows.extend(rows),
-            Update::Finished { result, connected } => return (result, grid, connected),
+            Update::Finished {
+                result, connected, ..
+            } => return (result, grid, connected),
         }
     }
 }
@@ -511,6 +514,19 @@ fn mysql_live() {
     assert_eq!(committed.autocommit, Some(false));
     assert_eq!(observe(&mut worker, ""), "31");
 
+    let (streamed, first_page) = success(run(
+        &mut worker,
+        &profile,
+        None,
+        Action::Sql(format!(
+            "SELECT id, SLEEP(0.3), REPEAT('x', 65536) FROM {table} WHERE id <= 5 ORDER BY id"
+        )),
+        1,
+        1,
+    ));
+    assert_eq!(first_page.rows[0][0].as_deref(), Some("1"));
+    assert_eq!(streamed.pages.unwrap().page_count(), 5);
+
     let (pending, _) = success(sql(
         &mut worker,
         &format!("INSERT INTO {table} (id) VALUES (102)"),
@@ -642,26 +658,63 @@ fn mysql_live() {
         &mut worker,
         &format!("INSERT INTO {table} (id) VALUES (101)"),
     ));
-    let deadline = run(
+    let (_, slow_query) = success(run(
         &mut worker,
         &profile,
         None,
-        Action::Sql("SELECT SLEEP(4)".into()),
+        Action::Sql("SELECT SLEEP(6)".into()),
         20,
-        1,
-    );
-    assert!(deadline.0.err().unwrap().summary.contains("已超时"));
-    assert!(!deadline.2);
-    assert_eq!(observe(&mut worker, "WHERE id=101"), "0");
-    let (reconnected, _) = success(run(
+        DEFAULT_TIMEOUT,
+    ));
+    assert_eq!(slow_query.rows, [vec![Some("0".into())]]);
+    let (_, before_timeout) = success(sql(&mut worker, "SELECT CONNECTION_ID()"));
+    success(run(
         &mut worker,
-        &profile,
-        Some(&password),
-        Action::Connect,
+        &observer,
+        None,
+        Action::Sql("START TRANSACTION".into()),
         20,
         5,
     ));
-    assert_eq!(reconnected.autocommit, Some(false));
+    let lock_row = format!("SELECT id FROM {table} WHERE id=1 FOR UPDATE");
+    success(run(
+        &mut worker,
+        &observer,
+        None,
+        Action::Sql(lock_row.clone()),
+        20,
+        5,
+    ));
+    let deadline = run(&mut worker, &profile, None, Action::Sql(lock_row), 20, 1);
+    let timeout = deadline.0.err().unwrap();
+    assert_eq!(timeout.summary, "SQL 执行超时（1 秒），已取消当前语句");
+    assert!(deadline.2);
+    assert_eq!(observe(&mut worker, "WHERE id=101"), "0");
+    let (retained, after_timeout) = success(sql(&mut worker, "SELECT CONNECTION_ID()"));
+    assert_eq!(before_timeout.rows, after_timeout.rows);
+    assert_eq!(retained.autocommit, Some(false));
+    assert_eq!(retained.transaction, Some(true));
+    success(transact(&mut worker, &profile, TransactionAction::Rollback));
+    success(transact(
+        &mut worker,
+        &observer,
+        TransactionAction::Rollback,
+    ));
+    let stalled = run(
+        &mut worker,
+        &profile,
+        None,
+        Action::Sql(format!(
+            "SELECT id, REPEAT('x',65536) FROM {table} WHERE id <= 2 AND (id=1 OR SLEEP(3)=0) ORDER BY id"
+        )),
+        1,
+        1,
+    );
+    assert!(stalled.2);
+    assert!(stalled.0.err().unwrap().summary.contains("结果读取超时"));
+    assert_eq!(stalled.1.rows[0][0].as_deref(), Some("1"));
+    let (_, after_read_timeout) = success(sql(&mut worker, "SELECT CONNECTION_ID()"));
+    assert_eq!(before_timeout.rows, after_read_timeout.rows);
     success(sql(&mut worker, &format!("DROP TABLE {table}")));
 
     let mut pending = worker.start(

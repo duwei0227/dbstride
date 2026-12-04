@@ -39,6 +39,8 @@ pub struct Profile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password_env: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<Password>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<PathBuf>,
 }
 
@@ -82,9 +84,14 @@ impl Profile {
                 .parse::<u32>()
                 .context("Redis 库编号必须是非负整数")?;
         }
+        let password_sources = [
+            self.password.is_some(),
+            self.password_env.is_some(),
+            self.credential_ref.is_some(),
+        ];
         ensure!(
-            self.credential_ref.is_none() || self.password_env.is_none(),
-            "凭据引用与密码环境变量请二选一"
+            password_sources.into_iter().filter(|&set| set).count() <= 1,
+            "每个连接只能设置一种密码来源"
         );
         Ok(())
     }
@@ -169,7 +176,9 @@ pub fn default_path() -> Result<PathBuf> {
 
 pub fn load(path: &Path) -> Result<Config> {
     match fs::read_to_string(path) {
-        Ok(source) => parse(&source).with_context(|| format!("配置文件 {}", path.display())),
+        Ok(source) => {
+            parse(&Zeroizing::new(source)).with_context(|| format!("配置文件 {}", path.display()))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(error) => Err(error).with_context(|| format!("读取 {}", path.display())),
     }
@@ -182,8 +191,15 @@ pub fn save(path: &Path, config: &Config) -> Result<()> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(directory)?;
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    file.write_all(toml::to_string_pretty(config)?.as_bytes())?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o600));
+    }
+    let mut file = builder.tempfile_in(directory)?;
+    let source = Zeroizing::new(toml::to_string_pretty(config)?);
+    file.write_all(source.as_bytes())?;
     file.as_file().sync_all()?;
     file.persist(path)
         .with_context(|| format!("保存 {}", path.display()))?;
@@ -217,6 +233,9 @@ pub fn lock(path: &Path) -> Result<fs::File> {
 pub type Password = Zeroizing<String>;
 
 pub fn password(profile: &Profile) -> Result<Option<Password>> {
+    if let Some(password) = &profile.password {
+        return Ok(Some(password.clone()));
+    }
     if let Some(name) = &profile.password_env {
         return Ok(Some(Zeroizing::new(
             std::env::var(name).with_context(|| format!("未设置密码环境变量 {name}"))?,
@@ -236,27 +255,9 @@ fn entry(reference: &str) -> Result<keyring::Entry> {
     Ok(keyring::Entry::new("dbstride", reference)?)
 }
 
-pub fn store_password(reference: &str, password: &str) -> Result<()> {
-    entry(reference)?
-        .set_password(password)
-        .context("系统凭据库不可用。可取消保存密码，改为仅本次会话使用")
-}
-
 pub fn clear_password(reference: &str) -> Result<()> {
     match entry(reference)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(error) => Err(error).context("无法清除系统凭据"),
-    }
-}
-
-pub fn take_password(reference: &str) -> Result<Option<Password>> {
-    match entry(reference)?.get_password() {
-        Ok(password) => {
-            let password = Zeroizing::new(password);
-            clear_password(reference)?;
-            Ok(Some(password))
-        }
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(error).context("无法读取系统凭据，未更改连接配置"),
     }
 }

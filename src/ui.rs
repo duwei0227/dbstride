@@ -62,22 +62,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Constraint::Length(2),
     ])
     .areas(area);
-    frame.render_widget(
-        Line::from(vec![
-            Span::styled(" dbstride ", SELECTED),
-            Span::raw(" F1 帮助 "),
-        ]),
-        top,
-    );
-    button_right(
-        frame,
-        top,
-        "侧栏 Ctrl+B",
-        true,
-        false,
-        Click::Collapse,
-        &mut hits,
-    );
+    frame.render_widget(Line::styled(" dbstride ", SELECTED), top);
+    button_right(frame, top, "侧栏", true, false, Click::Collapse, &mut hits);
     let show_sidebar = app.sidebar && area.width >= 66;
     if show_sidebar {
         let [rail, query] = Layout::horizontal([
@@ -93,21 +79,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_query(frame, app, main, &mut hits);
     }
 
-    let [shortcuts, message] =
+    let [actions, message] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(footer);
-    let text = if show_sidebar {
-        "Tab 切换焦点  F2 新建  F3 编辑  F4 连接  F12 管理"
-    } else {
-        "Tab 切换焦点  F2 新建  F4 连接"
-    };
-    frame.render_widget(Line::styled(text, Style::default().fg(DIM)), shortcuts);
-    button_right(
+    let left = button_right(frame, actions, "退出", true, false, Click::Quit, &mut hits);
+    button(
         frame,
-        shortcuts,
-        "F10 退出",
+        left,
+        "F1 快捷键",
         true,
         false,
-        Click::Quit,
+        Click::Help,
         &mut hits,
     );
     if !app.notice.is_empty() {
@@ -115,14 +96,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             Line::styled(
                 query::preview(&app.notice, usize::from(message.width)),
                 Style::default().fg(Color::Yellow),
-            ),
-            message,
-        );
-    } else {
-        frame.render_widget(
-            Line::styled(
-                "方向键移动  PgUp/PgDn 翻屏  Enter 打开单元格",
-                Style::default().fg(DIM),
             ),
             message,
         );
@@ -149,11 +122,15 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
     frame.render_widget(border, area);
     let items = app.sidebar_items();
     if items.is_empty() {
-        frame.render_widget(
-            Paragraph::new("F2 新建连接").style(Style::default().fg(DIM)),
-            inside,
+        button(
+            frame,
+            line_area(inside, 0),
+            "新建连接",
+            true,
+            false,
+            Click::New,
+            hits,
         );
-        hits.push((line_area(inside, 0), Click::New));
         return;
     }
     let [list, actions] =
@@ -251,7 +228,7 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
     button(
         frame,
         line_area(actions, 0),
-        "新建 F2",
+        "新建连接",
         true,
         false,
         Click::New,
@@ -260,7 +237,7 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
     button(
         frame,
         line_area(actions, 1),
-        "连接管理 F12",
+        "连接管理",
         app.active.is_some(),
         false,
         Click::Manage,
@@ -273,7 +250,7 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             button(
                 frame,
                 line_area(actions, 2),
-                "刷新对象 F11",
+                "刷新对象",
                 connected,
                 false,
                 Click::Refresh,
@@ -284,7 +261,7 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             button(
                 frame,
                 line_area(actions, 2),
-                "浏览键 Ctrl+L",
+                "浏览键",
                 connected,
                 false,
                 Click::Filter,
@@ -385,7 +362,7 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         let (label, enabled, primary, action) = if busy {
             ("停止", app.cancellable(), false, Click::Stop)
         } else {
-            ("F5", connected, true, Click::Run)
+            ("执行", connected, true, Click::Run)
         };
         button_right(frame, left, label, enabled, primary, action, hits)
     } else {
@@ -405,7 +382,7 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         button_right(
             frame,
             left,
-            "执行 F5",
+            "执行",
             connected && !busy,
             true,
             Click::Run,
@@ -431,15 +408,11 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         Click::Timeout,
         hits,
     );
-    if left.width >= 9 {
+    if left.width >= 6 {
         button(
             frame,
             left,
-            if left.width >= 18 {
-                "补全 Ctrl+Space"
-            } else {
-                "补全"
-            },
+            "补全",
             app.active.is_some(),
             false,
             Click::Complete,
@@ -482,9 +455,9 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         );
     }
     let default_status = if app.active.is_some() {
-        "F4 连接"
+        "请先选择连接"
     } else {
-        "F2 新建连接"
+        "请先新建连接"
     };
     if let Some(view) = app.view_mut() {
         draw_results(frame, view, results, focus == Focus::Results, !busy, hits);
@@ -891,15 +864,7 @@ fn draw_edit_status(
 ) {
     let mut status = area;
     if let Some(editor) = &result.edits.inline {
-        status = button_right(
-            frame,
-            status,
-            "存入 Enter",
-            true,
-            true,
-            Click::SaveCell,
-            hits,
-        );
+        status = button_right(frame, status, "存入", true, true, Click::SaveCell, hits);
         if editor.nullable {
             status = button_right(
                 frame,
@@ -966,7 +931,7 @@ fn draw_edit_status(
         status = button_right(
             frame,
             status,
-            "编辑 E",
+            "编辑",
             can_edit,
             false,
             Click::EditCell,
@@ -1512,7 +1477,7 @@ fn render_modal(frame: &mut Frame, app: &App, modal: &mut Modal, hits: &mut Hits
             };
             let area = dialog(frame, 48, 6, title, hits);
             frame.render_widget(
-                Paragraph::new("Enter / Y 确认     Esc 返回").wrap(Wrap { trim: true }),
+                Paragraph::new("Enter / Y 确认").wrap(Wrap { trim: true }),
                 area,
             );
         }
@@ -1521,18 +1486,106 @@ fn render_modal(frame: &mut Frame, app: &App, modal: &mut Modal, hits: &mut Hits
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::raw(query::safe_text(prefix, false)),
-                    Line::styled("Enter 浏览 · Esc 返回", Style::default().fg(DIM)),
+                    Line::styled("Enter 浏览", Style::default().fg(DIM)),
                 ])
                 .wrap(Wrap { trim: false }),
                 area,
             );
         }
-        Modal::Help => {
-            let area = dialog(frame, 72, 18, "快捷键", hits);
-            frame.render_widget(Paragraph::new(
-                "Tab / Shift+Tab 切换区域\nF2 新建 · F3 编辑 · F4 连接 · F12 连接管理\nF5 执行 MySQL 脚本/选区或 Redis 命令 · Esc 停止等待\nShift+F5 执行当前 SQL · Ctrl+PgUp/PgDn 切换结果页签\nCtrl+T 切换 MySQL 自动提交\nCtrl+Space 补全 · ↑↓ 选择 · Enter/Tab 插入\nF6 切换行数上限 · F7 切换超时\nF8 表结构 · F9 下一页 · Shift+F9 上一页\nF11 刷新 MySQL 对象 · Ctrl+L 浏览 Redis 键\n方向键移动 · PgUp/PgDn 翻屏 · Enter 打开单元格\nE 编辑单元格 · Ctrl+S 查看待保存的修改\nCtrl+B 切换侧栏 · F10 退出")
-                .wrap(Wrap { trim: false }), area);
+        Modal::Help { scroll } => draw_shortcuts(frame, scroll, hits),
+    }
+}
+
+fn draw_shortcuts(frame: &mut Frame, scroll: &mut u16, hits: &mut Hits) {
+    let area = dialog(frame, 66, 26, "快捷键", hits);
+    let [list, hint] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+    let key_style = Style::default().fg(ACCENT);
+    let groups: &[(&str, &[(&str, &str)])] = &[
+        (
+            "通用",
+            &[
+                ("Tab / Shift+Tab", "切换焦点"),
+                ("Ctrl+B", "显示或隐藏侧栏"),
+                ("Esc", "取消执行、编辑或关闭弹窗"),
+                ("F10", "退出"),
+                ("Ctrl+C", "在侧栏或结果区退出"),
+            ],
+        ),
+        (
+            "连接与对象",
+            &[
+                ("F2", "新建连接 / 保存连接表单"),
+                ("F3", "编辑连接"),
+                ("F4", "连接或重连"),
+                ("F8", "查看表结构"),
+                ("F11", "刷新 MySQL 对象"),
+                ("F12", "打开连接管理"),
+                ("Ctrl+L", "浏览 Redis 键"),
+            ],
+        ),
+        (
+            "查询编辑器",
+            &[
+                ("F5", "执行查询 / 测试连接"),
+                ("Shift+F5", "执行光标处的 SQL"),
+                ("Ctrl+Space", "打开补全"),
+                ("F6", "切换默认行数上限"),
+                ("F7", "切换超时"),
+                ("Ctrl+T", "切换 MySQL 自动提交"),
+            ],
+        ),
+        (
+            "结果表格",
+            &[
+                ("方向键", "移动选中单元格"),
+                ("PgUp / PgDn", "在当前页内翻屏"),
+                ("Ctrl+PgUp / Ctrl+PgDn", "切换结果页签"),
+                ("F9 / Shift+F9", "下一页 / 上一页"),
+                ("Enter", "查看或编辑单元格"),
+                ("E", "编辑单元格"),
+                ("Ctrl+S", "保存单元格或确认修改"),
+                ("Ctrl+E", "查看错误详情"),
+            ],
+        ),
+        (
+            "表单与详情",
+            &[
+                ("Ctrl+U", "清空当前表单输入框"),
+                ("J / R", "查看格式化 JSON / 原始内容"),
+            ],
+        ),
+    ];
+    let mut lines = Vec::new();
+    let width = usize::from(list.width);
+    for (title, keys) in groups {
+        if !lines.is_empty() {
+            lines.push(Line::default());
         }
+        lines.push(Line::styled(
+            *title,
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        for (key, action) in *keys {
+            let key_column = 24;
+            if key.width() <= key_column && key_column + action.width() <= width {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{key}{}", " ".repeat(key_column - key.width())),
+                        key_style,
+                    ),
+                    Span::raw(*action),
+                ]));
+            } else {
+                lines.push(Line::styled(query::preview(key, width), key_style));
+                lines.push(Line::raw(query::preview(&format!("  {action}"), width)));
+            }
+        }
+    }
+    let max_scroll = lines.len().saturating_sub(usize::from(list.height)) as u16;
+    *scroll = (*scroll).min(max_scroll);
+    frame.render_widget(Paragraph::new(lines).scroll((*scroll, 0)), list);
+    if max_scroll > 0 {
+        frame.render_widget(Line::styled("↑↓ 滚动", Style::default().fg(DIM)), hint);
     }
 }
 
@@ -1649,7 +1702,7 @@ fn draw_form(frame: &mut Frame, form: &Form, busy: bool, hits: &mut Hits) {
         }
     }
     let message = if form.notice.is_empty() {
-        "Tab/↑↓ 选字段 · ←/→ 或空格切换选项 · F2 保存"
+        "Tab/↑↓ 选字段 · ←/→ 或空格切换选项"
     } else {
         &form.notice
     };
@@ -1659,11 +1712,11 @@ fn draw_form(frame: &mut Frame, form: &Form, busy: bool, hits: &mut Hits) {
             .style(Style::default().fg(DIM)),
         notice,
     );
-    let remaining = button_right(frame, controls, "保存 F2", !busy, true, Click::Save, hits);
+    let remaining = button_right(frame, controls, "保存", !busy, true, Click::Save, hits);
     button_right(
         frame,
         remaining,
-        "测试连接 F5",
+        "测试连接",
         !busy,
         false,
         Click::Test,
@@ -1757,10 +1810,7 @@ fn draw_structure(
             0,
         );
     }
-    frame.render_widget(
-        Line::styled("方向键滚动 · Esc 关闭", Style::default().fg(DIM)),
-        hints,
-    );
+    frame.render_widget(Line::styled("方向键滚动", Style::default().fg(DIM)), hints);
 }
 
 fn meta_table(
@@ -1894,15 +1944,7 @@ fn draw_cell_editor(frame: &mut Frame, editor: &mut CellEditor, hits: &mut Hits)
         ),
         error,
     );
-    let left = button_right(
-        frame,
-        actions,
-        "存入 Ctrl+S",
-        true,
-        true,
-        Click::SaveCell,
-        hits,
-    );
+    let left = button_right(frame, actions, "存入", true, true, Click::SaveCell, hits);
     if editor.nullable {
         button(
             frame,
@@ -2195,7 +2237,7 @@ fn dialog(frame: &mut Frame, width: u16, height: u16, title: &str, hits: &mut Hi
     frame.render_widget(border, area);
     let [heading, body] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
-    let left = button_right(frame, heading, "Esc 关闭", true, false, Click::Close, hits);
+    let left = button_right(frame, heading, "关闭", true, false, Click::Close, hits);
     frame.render_widget(
         Line::styled(
             query::preview(title, usize::from(left.width)),
@@ -2309,6 +2351,40 @@ mod editor_tests {
                 Some(symbol)
             })
             .collect()
+    }
+
+    #[test]
+    fn shortcut_reference_opens_from_the_footer_and_scrolls() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+
+        let mut app = test_app();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let shown = screen(&terminal);
+        assert_eq!(shown.matches("F1 快捷键").count(), 1);
+        assert!(!shown.contains("F2") && !shown.contains("F5") && !shown.contains("Ctrl+B"));
+        let help = app
+            .hits
+            .iter()
+            .find_map(|(area, click)| matches!(click, Click::Help).then_some(*area))
+            .unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: help.x,
+            row: help.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("连接与对象"));
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("表单与详情") && screen(&terminal).contains("Ctrl+U"));
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(app.modal.is_none());
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)));
+        assert!(matches!(app.modal, Some(Modal::Help { scroll: 0 })));
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub enum Click {
     Filter,
     Refresh,
     Collapse,
+    Help,
     Quit,
     FormField(usize),
     FormChoice { row: usize, option: usize },
@@ -585,7 +586,9 @@ pub enum Modal {
     },
     Confirm(Confirmation),
     Filter(String),
-    Help,
+    Help {
+        scroll: u16,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -1115,7 +1118,7 @@ impl App {
             {
                 self.start(Action::Objects, Purpose::Objects);
             }
-            None => self.notice = "请先新建连接（F2）".into(),
+            None => self.notice = "请先新建连接".into(),
             _ => {}
         }
     }
@@ -1126,7 +1129,7 @@ impl App {
             return;
         }
         let Some(owner) = self.active.clone() else {
-            self.notice = "请先新建连接（F2）".into();
+            self.notice = "请先新建连接".into();
             return;
         };
         self.start_for(owner, action, purpose);
@@ -1736,13 +1739,13 @@ impl App {
             return;
         }
         let Some(driver) = self.profile().map(|p| p.driver) else {
-            self.notice = "请先新建连接（F2）".into();
+            self.notice = "请先新建连接".into();
             return;
         };
         let owner = self.active.clone().unwrap();
         let view = self.view_mut().unwrap();
         if !view.connected {
-            self.notice = "请先连接（F4）".into();
+            self.notice = "请先连接数据库".into();
             return;
         }
         let lines = view.editor.lines();
@@ -2356,7 +2359,7 @@ impl App {
                 view.script = ScriptResults::default();
                 view.database = None;
                 view.more_keys = false;
-                view.result.status = "配置已保存，按 F4 连接".into();
+                view.result.status = "配置已保存，请连接数据库".into();
                 self.views.insert(profile.name.clone(), view);
             }
             if let Some(secret) = self.secrets.remove(original) {
@@ -2377,7 +2380,7 @@ impl App {
             }
         }
         self.select_profile(&profile.name, false);
-        self.notice = "配置已保存，按 F4 连接".into();
+        self.notice = "配置已保存，请连接数据库".into();
         Ok(())
     }
 
@@ -2633,6 +2636,9 @@ impl App {
                                 Modal::Structure { scroll, .. } => {
                                     *scroll = scroll.saturating_add_signed(dy as i16)
                                 }
+                                Modal::Help { scroll } => {
+                                    *scroll = scroll.saturating_add_signed(dy as i16)
+                                }
                                 Modal::Form(form) => {
                                     form.select(
                                         form.selected
@@ -2866,10 +2872,7 @@ impl App {
             return;
         }
         let action = match key.code {
-            KeyCode::F(1) => {
-                self.modal = Some(Modal::Help);
-                return;
-            }
+            KeyCode::F(1) => Some(Click::Help),
             KeyCode::F(2) => Some(Click::New),
             KeyCode::F(3) => Some(Click::Edit),
             KeyCode::F(4) => {
@@ -3217,7 +3220,11 @@ impl App {
                 }
                 self.modal = Some(Modal::Filter(prefix));
             }
-            Modal::Help => self.modal = Some(Modal::Help),
+            Modal::Help { scroll } => {
+                self.modal = Some(Modal::Help {
+                    scroll: scroll.saturating_add_signed(scroll_delta(key.code)),
+                });
+            }
         }
     }
 
@@ -3465,6 +3472,7 @@ impl App {
                     Focus::Editor
                 };
             }
+            Click::Help => self.modal = Some(Modal::Help { scroll: 0 }),
             Click::Quit => self.request_exit(),
             Click::Detail(row, col) => {
                 self.focus = Focus::Results;

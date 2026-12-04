@@ -1,8 +1,10 @@
 use anyhow::{Result, ensure};
 use std::borrow::Cow;
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const LIMITS: [usize; 4] = [20, 50, 100, 200];
+pub const RESULT_PAGE_SIZE: usize = 20;
 pub const DEFAULT_TIMEOUT: u64 = 30;
 pub const TIMEOUTS: [u64; 6] = [1, 5, DEFAULT_TIMEOUT, 60, 120, 300];
 
@@ -116,6 +118,144 @@ pub fn without_comments(mut sql: &str) -> &str {
             return sql;
         }
     }
+}
+
+#[derive(PartialEq)]
+pub(crate) enum SqlToken<'a> {
+    Word(&'a str),
+    Quoted(String),
+    Symbol(char),
+    Literal,
+    OptimizerHint,
+}
+
+impl SqlToken<'_> {
+    pub(crate) fn is_word(&self, word: &str) -> bool {
+        matches!(self, Self::Word(value) if value.eq_ignore_ascii_case(word))
+    }
+
+    pub(crate) fn name(&self) -> Option<String> {
+        match self {
+            Self::Word(name) => Some((*name).to_owned()),
+            Self::Quoted(name) => Some(name.clone()),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn sql_tokens(mut sql: &str) -> Option<Vec<SqlToken<'_>>> {
+    fn word(ch: char) -> bool {
+        ch.is_alphanumeric() || matches!(ch, '_' | '$')
+    }
+
+    let mut tokens = Vec::new();
+    while let Some(ch) = sql.chars().next() {
+        if ch.is_whitespace() {
+            sql = sql.trim_start();
+        } else if ch == '#'
+            || (sql.starts_with("--") && sql.as_bytes().get(2).is_none_or(u8::is_ascii_whitespace))
+        {
+            sql = sql.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if let Some(comment) = sql.strip_prefix("/*") {
+            if comment.starts_with('!') || comment.starts_with("M!") || comment.starts_with("m!") {
+                return None;
+            }
+            if comment.starts_with('+') {
+                tokens.push(SqlToken::OptimizerHint);
+            }
+            sql = comment.split_once("*/")?.1;
+        } else if matches!(ch, '`' | '\'' | '"') {
+            sql = &sql[1..];
+            let mut name = String::new();
+            loop {
+                let end = sql.find(ch)?;
+                let part = &sql[..end];
+                if ch == '`' {
+                    name.push_str(part);
+                } else if part.contains('\\') {
+                    // The interpretation depends on the session's NO_BACKSLASH_ESCAPES mode.
+                    return None;
+                }
+                sql = &sql[end + 1..];
+                let Some(rest) = sql.strip_prefix(ch) else {
+                    break;
+                };
+                if ch == '`' {
+                    name.push(ch);
+                }
+                sql = rest;
+            }
+            tokens.push(if ch == '`' {
+                SqlToken::Quoted(name)
+            } else {
+                SqlToken::Literal
+            });
+        } else if word(ch) {
+            let end = sql.find(|ch| !word(ch)).unwrap_or(sql.len());
+            tokens.push(SqlToken::Word(&sql[..end]));
+            sql = &sql[end..];
+        } else {
+            tokens.push(SqlToken::Symbol(ch));
+            sql = &sql[ch.len_utf8()..];
+        }
+    }
+    Some(tokens)
+}
+
+pub fn mysql_with_default_limit(sql: &str, limit: usize) -> Cow<'_, str> {
+    if mysql_needs_default_limit(sql) {
+        // A newline keeps the appended clause outside any trailing line comment.
+        Cow::Owned(format!("{sql}\nLIMIT {}", limit.max(1)))
+    } else {
+        Cow::Borrowed(sql)
+    }
+}
+
+fn mysql_needs_default_limit(sql: &str) -> bool {
+    use SqlToken::{OptimizerHint, Symbol};
+
+    let Some(tokens) = sql_tokens(sql) else {
+        return false;
+    };
+    let mut depth = 0;
+    let mut outer = Vec::new();
+    for token in &tokens {
+        match token {
+            Symbol('(') => depth += 1,
+            Symbol(')') if depth > 0 => depth -= 1,
+            Symbol(')' | ';' | '；') => return false,
+            OptimizerHint => {}
+            _ if depth == 0 => outer.push(token),
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return false;
+    }
+    let Some(first) = outer.first() else {
+        return false;
+    };
+    let command = if first.is_word("WITH") {
+        outer.iter().copied().find(|token| {
+            [
+                "SELECT", "UPDATE", "DELETE", "INSERT", "REPLACE", "TABLE", "VALUES",
+            ]
+            .iter()
+            .any(|word| token.is_word(word))
+        })
+    } else {
+        Some(*first)
+    };
+    command.is_some_and(|command| command.is_word("SELECT"))
+        && outer.iter().any(|token| token.is_word("FROM"))
+        && !outer.iter().any(|token| {
+            ["LIMIT", "INTO", "FOR", "LOCK", "PROCEDURE"]
+                .iter()
+                .any(|word| token.is_word(word))
+        })
+        && !tokens
+            .windows(2)
+            .any(|pair| matches!(pair, [Symbol(':'), Symbol('=')]))
 }
 
 pub fn sql_read_only(sql: &str) -> bool {
@@ -255,6 +395,54 @@ pub fn safe_text(value: &str, multiline: bool) -> String {
         }
     }
     text
+}
+
+pub fn cell_preview(value: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    fn escape_in_cell(ch: char) -> bool {
+        ch.is_control()
+            || matches!(
+                ch,
+                '\u{00ad}' | '\u{061c}' | '\u{200b}' | '\u{200e}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}' | '\u{fffd}'
+            )
+    }
+
+    let ellipsis = &"..."[..width.min(3)];
+    let max_bytes = width.saturating_mul(16).saturating_add(32);
+    let mut preview = String::new();
+    let mut used = 0;
+    let mut ellipsis_at = 0;
+    for grapheme in value.graphemes(true) {
+        let zero_width = grapheme.width() == 0;
+        let escaped = if zero_width || grapheme.chars().any(escape_in_cell) {
+            let mut escaped = String::new();
+            for ch in grapheme.chars() {
+                if zero_width || escape_in_cell(ch) {
+                    escaped.extend(ch.escape_default());
+                } else {
+                    escaped.push(ch);
+                }
+            }
+            Cow::Owned(escaped)
+        } else {
+            Cow::Borrowed(grapheme)
+        };
+        used += escaped.width();
+        if used > width || preview.len() + escaped.len() > max_bytes {
+            preview.truncate(ellipsis_at);
+            preview.push_str(ellipsis);
+            break;
+        }
+        preview.push_str(&escaped);
+        if used <= width - ellipsis.len() {
+            ellipsis_at = preview.len();
+        }
+    }
+    preview
 }
 
 pub fn preview(value: &str, width: usize) -> String {

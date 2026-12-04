@@ -2,7 +2,7 @@ use super::{
     CellChange, EditColumn, EditConflict, EditResult, EditTarget, Object, Outcome, Row, ident,
     mysql_row, mysql_status,
 };
-use crate::query;
+use crate::query::{self, SqlToken as Token, sql_tokens};
 use anyhow::{Context, Result, ensure};
 use mysql_async::{Column, Conn, Row as MysqlRow, Value, consts::StatusFlags, prelude::Queryable};
 use std::collections::{BTreeMap, HashSet};
@@ -19,87 +19,6 @@ impl Source {
             table: object.name.clone(),
         })
     }
-}
-
-#[derive(PartialEq)]
-enum Token<'a> {
-    Word(&'a str),
-    Quoted(String),
-    Symbol(char),
-    Literal,
-}
-
-impl Token<'_> {
-    fn is_word(&self, word: &str) -> bool {
-        matches!(self, Self::Word(value) if value.eq_ignore_ascii_case(word))
-    }
-
-    fn name(&self) -> Option<String> {
-        match self {
-            Self::Word(name) => Some((*name).to_owned()),
-            Self::Quoted(name) => Some(name.clone()),
-            _ => None,
-        }
-    }
-}
-
-fn sql_tokens(mut sql: &str) -> Option<Vec<Token<'_>>> {
-    fn word(ch: char) -> bool {
-        ch.is_alphanumeric() || matches!(ch, '_' | '$')
-    }
-
-    let mut tokens = Vec::new();
-    while let Some(ch) = sql.chars().next() {
-        if ch.is_whitespace() {
-            sql = sql.trim_start();
-        } else if ch == '#'
-            || (sql.starts_with("--") && sql.as_bytes().get(2).is_none_or(u8::is_ascii_whitespace))
-        {
-            sql = sql.split_once('\n').map_or("", |(_, rest)| rest);
-        } else if let Some(comment) = sql.strip_prefix("/*") {
-            if comment.starts_with(['!', '+'])
-                || comment.starts_with("M!")
-                || comment.starts_with("m!")
-            {
-                return None;
-            }
-            sql = comment.split_once("*/")?.1;
-        } else if matches!(ch, '`' | '\'' | '"') {
-            sql = &sql[1..];
-            let mut name = String::new();
-            loop {
-                let end = sql.find(ch)?;
-                let part = &sql[..end];
-                if ch == '`' {
-                    name.push_str(part);
-                } else if part.contains('\\') {
-                    // The interpretation depends on the session's NO_BACKSLASH_ESCAPES mode.
-                    return None;
-                }
-                sql = &sql[end + 1..];
-                let Some(rest) = sql.strip_prefix(ch) else {
-                    break;
-                };
-                if ch == '`' {
-                    name.push(ch);
-                }
-                sql = rest;
-            }
-            tokens.push(if ch == '`' {
-                Token::Quoted(name)
-            } else {
-                Token::Literal
-            });
-        } else if word(ch) {
-            let end = sql.find(|ch| !word(ch)).unwrap_or(sql.len());
-            tokens.push(Token::Word(&sql[..end]));
-            sql = &sql[end..];
-        } else {
-            tokens.push(Token::Symbol(ch));
-            sql = &sql[ch.len_utf8()..];
-        }
-    }
-    Some(tokens)
 }
 
 fn take_name(tokens: &mut &[Token<'_>]) -> Option<String> {
@@ -137,6 +56,9 @@ pub(super) fn select_source(sql: &str) -> Option<Source> {
         return None;
     }
     let tokens = sql_tokens(sql)?;
+    if tokens.contains(&Token::OptimizerHint) {
+        return None;
+    }
     let mut tokens = tokens.as_slice();
     if !take_word(&mut tokens, "SELECT") {
         return None;

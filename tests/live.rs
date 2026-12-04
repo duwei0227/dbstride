@@ -2,8 +2,8 @@
 use dbstride::{
     config::{Driver, Password, Profile},
     db::{
-        Action, CellChange, EditResult, Failure, Grid, Object, Outcome, TransactionAction, Update,
-        Worker,
+        Action, CellChange, EditResult, Failure, Grid, Object, Outcome, SessionKind,
+        TransactionAction, Update, Worker,
     },
     query::DEFAULT_TIMEOUT,
 };
@@ -519,13 +519,14 @@ fn mysql_live() {
         &profile,
         None,
         Action::Sql(format!(
-            "SELECT id, SLEEP(0.3), REPEAT('x', 65536) FROM {table} WHERE id <= 5 ORDER BY id"
+            "SELECT id, SLEEP(0.3), REPEAT('x', 65536) FROM {table} WHERE id <= 5 ORDER BY id LIMIT 5"
         )),
         1,
         1,
     ));
     assert_eq!(first_page.rows[0][0].as_deref(), Some("1"));
-    assert_eq!(streamed.pages.unwrap().page_count(), 5);
+    assert_eq!(first_page.rows.len(), 5);
+    assert!(streamed.pages.is_none());
 
     let (pending, _) = success(sql(
         &mut worker,
@@ -620,9 +621,20 @@ fn mysql_live() {
     ));
     assert_eq!(grid.columns, ["payload", "label"]);
     assert!(grid.rows.is_empty());
-    let (mut result, grid) = success(sql(
+    let (capped, grid) = success(sql(
         &mut worker,
-        &format!("SELECT * FROM {table} ORDER BY id"),
+        &format!("SELECT * FROM {table} ORDER BY id -- use the client limit"),
+    ));
+    assert_eq!(grid.rows.len(), 20);
+    assert_eq!(grid.rows.last().unwrap()[0].as_deref(), Some("20"));
+    assert!(capped.pages.is_none());
+    let (mut result, grid) = success(run(
+        &mut worker,
+        &profile,
+        None,
+        Action::Sql(format!("SELECT * FROM {table} ORDER BY id LIMIT 31")),
+        50,
+        5,
     ));
     assert_eq!(grid.rows.len(), 20);
     assert!(!result.truncated);
@@ -705,7 +717,7 @@ fn mysql_live() {
         &profile,
         None,
         Action::Sql(format!(
-            "SELECT id, REPEAT('x',65536) FROM {table} WHERE id <= 2 AND (id=1 OR SLEEP(3)=0) ORDER BY id"
+            "SELECT id, REPEAT('x',65536) FROM {table} WHERE id <= 2 AND (id=1 OR SLEEP(3)=0) ORDER BY id LIMIT 2"
         )),
         1,
         1,
@@ -715,19 +727,76 @@ fn mysql_live() {
     assert_eq!(stalled.1.rows[0][0].as_deref(), Some("1"));
     let (_, after_read_timeout) = success(sql(&mut worker, "SELECT CONNECTION_ID()"));
     assert_eq!(before_timeout.rows, after_read_timeout.rows);
-    success(sql(&mut worker, &format!("DROP TABLE {table}")));
 
+    let browse = |worker: &mut Worker, action| {
+        let job = worker.start_in(
+            profile.clone(),
+            Some(Password::new(password.clone())),
+            action,
+            20,
+            5,
+            SessionKind::Browser,
+        );
+        success(collect(worker, job.id))
+    };
+    let (browser, _) = browse(&mut worker, Action::Connect);
+    assert_eq!(browser.autocommit, Some(true));
+    let (_, browser_before) = browse(&mut worker, Action::Sql("SELECT CONNECTION_ID()".into()));
+    assert_ne!(browser_before.rows, before_timeout.rows);
+
+    success(sql(
+        &mut worker,
+        &format!("INSERT INTO {table} (id) VALUES (103)"),
+    ));
     let mut pending = worker.start(
         profile.clone(),
         None,
-        Action::Sql("SELECT SLEEP(4)".into()),
-        20,
+        Action::Sql(format!(
+            "SELECT id, REPEAT('x',65536) FROM {table} WHERE id <= 2 AND (id=1 OR SLEEP(4)=0) ORDER BY id LIMIT 2"
+        )),
+        1,
         5,
     );
+    loop {
+        let event = worker.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(event.id, pending.id);
+        match event.update {
+            Update::Rows(rows) => {
+                assert_eq!(rows[0][0].as_deref(), Some("1"));
+                break;
+            }
+            Update::Columns(_) => {}
+            Update::Finished { .. } => panic!("expected rows from the running query"),
+        }
+    }
     pending.cancel();
     let cancelled = collect(&worker, pending.id);
-    assert!(cancelled.0.err().unwrap().summary.contains("停止等待"));
-    assert!(!cancelled.2);
+    assert_eq!(cancelled.0.err().unwrap().summary, "已取消当前语句");
+    assert!(cancelled.2);
+    let (retained, after_cancel) = success(sql(&mut worker, "SELECT CONNECTION_ID()"));
+    assert_eq!(after_cancel.rows, before_timeout.rows);
+    assert_eq!(retained.transaction, Some(true));
+    let (_, browser_rows) = browse(
+        &mut worker,
+        Action::Sql(format!("SELECT id FROM {table} WHERE id=103")),
+    );
+    assert!(browser_rows.rows.is_empty());
+    success(transact(&mut worker, &profile, TransactionAction::Rollback));
+    assert!(
+        run(&mut worker, &profile, None, Action::Disconnect, 20, 5)
+            .0
+            .is_ok()
+    );
+    let (_, browser_after) = browse(&mut worker, Action::Sql("SELECT CONNECTION_ID()".into()));
+    assert_eq!(browser_before.rows, browser_after.rows);
+    success(run(
+        &mut worker,
+        &observer,
+        None,
+        Action::Sql(format!("DROP TABLE {table}")),
+        20,
+        5,
+    ));
 }
 
 #[test]
@@ -796,6 +865,27 @@ fn redis_live() {
         5,
     ));
     assert!(!suggestions.suggestions.is_empty());
+    let list = format!("{prefix}list");
+    let values = (1..=25)
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    success(command(&mut worker, format!("RPUSH {list} {values}")));
+    let (redis_pages, first_page) = success(run(
+        &mut worker,
+        &profile,
+        None,
+        Action::Command(format!("LRANGE {list} 0 -1")),
+        50,
+        5,
+    ));
+    assert_eq!(first_page.rows.len(), 20);
+    let mut pages = redis_pages.pages.unwrap();
+    assert_eq!(pages.page_count(), 2);
+    let second_page = pages.read_page(1).unwrap();
+    assert_eq!(second_page.len(), 5);
+    assert_eq!(second_page[0].last().and_then(Option::as_deref), Some("21"));
+    success(command(&mut worker, format!("DEL {list}")));
     if profile.cluster() {
         assert_eq!(first_grid.columns.last().unwrap(), "节点");
         assert!(

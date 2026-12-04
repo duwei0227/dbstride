@@ -33,6 +33,38 @@ fn mysql_statement_boundaries_accept_both_semicolons() {
 }
 
 #[test]
+fn mysql_adds_default_limit_only_to_unbounded_table_selects() {
+    for sql in [
+        "SELECT * FROM orders",
+        "SELECT * FROM orders WHERE status = 'LIMIT' ORDER BY id -- first page",
+        "SELECT /*+ NO_RANGE_OPTIMIZATION(orders) */ * FROM orders # LIMIT 1",
+        "SELECT * FROM (SELECT * FROM orders LIMIT 100) AS recent",
+        "WITH recent AS (SELECT * FROM orders LIMIT 100) SELECT * FROM recent",
+        "SELECT id FROM orders UNION ALL SELECT id FROM archived_orders",
+    ] {
+        assert_eq!(
+            query::mysql_with_default_limit(sql, 20),
+            format!("{sql}\nLIMIT 20")
+        );
+    }
+    for sql in [
+        "SELECT * FROM orders LIMIT 0",
+        "SELECT * FROM orders LIMIT 50 OFFSET 10",
+        "WITH recent AS (SELECT * FROM orders) SELECT * FROM recent LIMIT 5",
+        "WITH recent AS (SELECT id FROM orders) DELETE FROM orders WHERE id IN (SELECT id FROM recent)",
+        "INSERT INTO cache SELECT * FROM orders",
+        "SELECT * FROM orders FOR UPDATE",
+        "SELECT * FROM orders INTO OUTFILE '/tmp/orders'",
+        "SELECT @row := id FROM orders",
+        "SELECT * FROM orders /*! LIMIT 1 */",
+        "SELECT 1",
+        "SELECT * FROM orders; SELECT * FROM archived_orders",
+    ] {
+        assert_eq!(query::mysql_with_default_limit(sql, 20), sql);
+    }
+}
+
+#[test]
 fn redis_arguments_preserve_empty_strings_and_spaces() {
     assert_eq!(
         query::redis_args(r#"SET "user profile" """#).unwrap(),
@@ -90,6 +122,20 @@ fn configuration_round_trips_plaintext_password_in_a_private_file() {
             .as_str(),
         password
     );
+}
+
+#[test]
+fn cell_previews_keep_graphemes_whole_and_escape_nonprinting_data() {
+    assert_eq!(query::cell_preview("订单👩‍💻e\u{301}", 7), "订单👩‍💻e\u{301}");
+    assert_eq!(query::cell_preview("订单👩‍💻未处理", 9), "订单👩‍💻...");
+    assert_eq!(query::cell_preview("Cafe\u{301}Z长", 6), "Caf...");
+    assert_eq!(
+        query::cell_preview("中\r\n\t\u{202e}\u{fffd}文", 32),
+        "中\\r\\n\\t\\u{202e}\\u{fffd}文"
+    );
+    assert_eq!(query::cell_preview("abc\u{202e}", 7), "abc...");
+    assert_eq!(query::cell_preview("中文", 1), ".");
+    assert_eq!(query::cell_preview("中文", 0), "");
 }
 
 #[test]

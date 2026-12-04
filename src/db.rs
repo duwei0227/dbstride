@@ -91,7 +91,6 @@ pub struct Grid {
 pub struct ResultPages {
     file: File,
     offsets: Vec<u64>,
-    page_size: usize,
 }
 
 impl ResultPages {
@@ -104,9 +103,43 @@ impl ResultPages {
         self.file.seek(SeekFrom::Start(offset))?;
         BufReader::new(&self.file)
             .lines()
-            .take(self.page_size)
+            .take(query::RESULT_PAGE_SIZE)
             .map(|line| Ok(serde_json::from_str(&line?)?))
             .collect()
+    }
+}
+
+struct ResultPageWriter {
+    file: BufWriter<File>,
+    offsets: Vec<u64>,
+    row_count: usize,
+}
+
+impl ResultPageWriter {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            file: BufWriter::new(tempfile::tempfile().context("无法创建查询结果缓存")?),
+            offsets: Vec::new(),
+            row_count: 0,
+        })
+    }
+
+    fn push(&mut self, row: &Row) -> Result<()> {
+        if self.row_count.is_multiple_of(query::RESULT_PAGE_SIZE) {
+            self.offsets.push(self.file.stream_position()?);
+        }
+        serde_json::to_writer(&mut self.file, row)?;
+        self.file.write_all(b"\n")?;
+        self.row_count += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Box<ResultPages>> {
+        let file = self.file.into_inner().map_err(|error| error.into_error())?;
+        Ok(Box::new(ResultPages {
+            file,
+            offsets: self.offsets,
+        }))
     }
 }
 
@@ -124,6 +157,12 @@ pub enum Action {
     CompleteColumns(Object),
     Transaction(TransactionAction),
     EditCells(EditTarget, Vec<CellChange>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SessionKind {
+    Editor,
+    Browser,
 }
 
 #[derive(Clone, Copy)]
@@ -169,16 +208,28 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn interrupted(seconds: u64, reading_results: bool) -> Self {
-        let operation = if reading_results {
-            "结果读取"
-        } else {
-            "SQL 执行"
+    fn interrupted(stop: StopReason, seconds: u64) -> Self {
+        let summary = match stop {
+            StopReason::Timeout(true) => format!("结果读取超时（{seconds} 秒），已取消当前语句"),
+            StopReason::Timeout(false) => format!("SQL 执行超时（{seconds} 秒），已取消当前语句"),
+            StopReason::Requested => "已取消当前语句".into(),
         };
         Self {
-            summary: format!("{operation}超时（{seconds} 秒），已取消当前语句"),
+            summary,
             detail: "MySQL 已中断当前语句，原会话仍可用。已显示的结果可能不完整。".into(),
             hint: Some("如涉及写入或提交，请核对结果及当前事务状态。"),
+        }
+    }
+
+    fn stopped(stop: StopReason, seconds: u64, had_session: bool) -> Self {
+        match stop {
+            StopReason::Timeout(reading_results) => {
+                Self::timed_out(seconds, had_session, reading_results)
+            }
+            StopReason::Requested if had_session => {
+                "客户端已停止等待。执行会话已断开，执行结果可能未知".into()
+            }
+            StopReason::Requested => "客户端已停止等待".into(),
         }
     }
 
@@ -313,9 +364,21 @@ impl Pending {
 
 type Slot = Arc<Mutex<Option<Session>>>;
 
+#[derive(Default)]
+struct ProfileSessions {
+    editor: Slot,
+    browser: Slot,
+}
+
+#[derive(Clone, Copy)]
+enum StopReason {
+    Timeout(bool),
+    Requested,
+}
+
 pub struct Worker {
     runtime: tokio::runtime::Runtime,
-    slots: HashMap<String, Slot>,
+    slots: HashMap<String, ProfileSessions>,
     tx: mpsc::Sender<Event>,
     pub rx: mpsc::Receiver<Event>,
     id: u64,
@@ -348,6 +411,25 @@ impl Worker {
         limit: usize,
         timeout: u64,
     ) -> Pending {
+        self.start_in(
+            profile,
+            password,
+            action,
+            limit,
+            timeout,
+            SessionKind::Editor,
+        )
+    }
+
+    pub fn start_in(
+        &mut self,
+        profile: Profile,
+        password: Option<Password>,
+        action: Action,
+        limit: usize,
+        timeout: u64,
+        kind: SessionKind,
+    ) -> Pending {
         self.id += 1;
         let output = Output {
             id: self.id,
@@ -357,7 +439,11 @@ impl Worker {
         let slot = if matches!(action, Action::Test) {
             Slot::default()
         } else {
-            self.slots.entry(profile.name.clone()).or_default().clone()
+            let slots = self.slots.entry(profile.name.clone()).or_default();
+            match kind {
+                SessionKind::Editor => slots.editor.clone(),
+                SessionKind::Browser => slots.browser.clone(),
+            }
         };
         let (cancel, mut cancelled) = oneshot::channel();
         self.runtime.spawn(async move {
@@ -387,9 +473,12 @@ impl Worker {
                                         .await??
                                 }
                             };
-                            let connected =
-                                Session::connect(&profile, supplied.as_deref().map(String::as_str))
-                                    .await?;
+                            let connected = Session::connect(
+                                &profile,
+                                supplied.as_deref().map(String::as_str),
+                                kind,
+                            )
+                            .await?;
                             if test {
                                 return Ok(Outcome {
                                     message: "连接测试成功".into(),
@@ -420,22 +509,28 @@ impl Worker {
                         }
                     }
                 });
+                let stop_request = async {
+                    tokio::select! {
+                        reading_results = output.wait_until_idle(Duration::from_secs(timeout)) => StopReason::Timeout(reading_results),
+                        _ = &mut cancelled => StopReason::Requested,
+                    }
+                };
                 tokio::select! {
+                    biased;
                     result = &mut future => (Some(result), None),
-                    reading_results = output.wait_until_idle(Duration::from_secs(timeout)) => {
+                    reason = stop_request => {
                         let executed = if let Some(target) = cancel_target {
-                            finish_mysql_after_timeout(target, &mut future).await
+                            finish_mysql_after_stop(target, &mut future).await
                         } else {
                             None
                         };
-                        (executed, Some(reading_results))
+                        (executed, Some(reason))
                     }
-                    _ = &mut cancelled => (None, None),
                 }
             };
             let mut recovered_status = None;
             let mut result = match (executed, stop) {
-                (Some(Err(error)), Some(reading_results))
+                (Some(Err(error)), Some(reason))
                     if matches!(error.downcast_ref::<mysql_async::Error>(),
                         Some(mysql_async::Error::Server(server)) if server.code == 1317) =>
                 {
@@ -447,10 +542,10 @@ impl Worker {
                         Ok(Ok(()))
                     ) {
                         recovered_status = mysql_status(conn);
-                        Err(Failure::interrupted(timeout, reading_results))
+                        Err(Failure::interrupted(reason, timeout))
                     } else {
                         session = None;
-                        Err(Failure::timed_out(timeout, had_session, reading_results))
+                        Err(Failure::stopped(reason, timeout, had_session))
                     }
                 }
                 (Some(result), _) => {
@@ -459,14 +554,11 @@ impl Worker {
                     }
                     result.map_err(Failure::from)
                 }
-                (None, Some(reading_results)) => {
+                (None, Some(reason)) => {
                     session = None;
-                    Err(Failure::timed_out(timeout, had_session, reading_results))
+                    Err(Failure::stopped(reason, timeout, had_session))
                 }
-                (None, None) => {
-                    session = None;
-                    Err("客户端已停止等待。会话已断开，执行结果可能未知".into())
-                }
+                (None, None) => unreachable!(),
             };
             let mysql_status = match &session {
                 Some(Session::Mysql(conn, _)) => mysql_status(conn),
@@ -497,7 +589,7 @@ struct MysqlCancelTarget {
     connection_id: u32,
 }
 
-async fn finish_mysql_after_timeout(
+async fn finish_mysql_after_stop(
     target: MysqlCancelTarget,
     mut running: impl Future<Output = Result<Outcome>> + Unpin,
 ) -> Option<Result<Outcome>> {
@@ -545,7 +637,7 @@ enum Session {
 }
 
 impl Session {
-    async fn connect(profile: &Profile, password: Option<&str>) -> Result<Self> {
+    async fn connect(profile: &Profile, password: Option<&str>, kind: SessionKind) -> Result<Self> {
         match profile.driver {
             Driver::Mysql => {
                 let ssl = profile.tls.then(|| {
@@ -564,10 +656,14 @@ impl Session {
                     .pass(password)
                     .ssl_opts(ssl);
                 let mut connection = Conn::new(opts).await.context("MySQL 连接失败")?;
-                if profile.read_only {
+                if profile.read_only || kind == SessionKind::Browser {
                     connection
                         .query_drop("SET SESSION TRANSACTION READ ONLY")
                         .await?;
+                }
+                if kind == SessionKind::Browser {
+                    connection.query_drop("SET SESSION autocommit = 1").await?;
+                    return Ok(Self::Mysql(Box::new(connection), None));
                 }
                 connection.query_drop("SET SESSION autocommit = 0").await?;
                 let server_uuid = match connection
@@ -603,7 +699,7 @@ impl Session {
                     conn,
                     &object,
                     after.as_deref(),
-                    limit,
+                    limit.clamp(1, query::RESULT_PAGE_SIZE),
                     output,
                     !profile.read_only,
                 )
@@ -653,7 +749,10 @@ impl Session {
             (Self::Redis(conn), Action::Command(text)) => {
                 conn.command(profile, &text, limit, output).await
             }
-            (Self::Redis(conn), Action::Scan(prefix)) => conn.scan(prefix, limit, output).await,
+            (Self::Redis(conn), Action::Scan(prefix)) => {
+                conn.scan(prefix, limit.clamp(1, query::RESULT_PAGE_SIZE), output)
+                    .await
+            }
             (Self::Redis(conn), Action::CompleteKeys(prefix)) => conn.complete_keys(&prefix).await,
             _ => bail!("此连接不支持该操作"),
         }
@@ -839,7 +938,8 @@ async fn mysql_query(
     let source = editable.then(|| mysql_edit::select_source(sql)).flatten();
     // Inspect the source first so diagnostics still refer to the user's statement.
     let edit_table = mysql_edit::load_table(conn, source).await?;
-    let mut result = conn.exec_iter(sql, ()).await?;
+    let sql = query::mysql_with_default_limit(sql, limit);
+    let mut result = conn.exec_iter(sql.as_ref(), ()).await?;
     let mut edit =
         edit_table.and_then(|table| mysql_edit::Projection::new(table, result.columns_ref()));
     let columns: Vec<_> = result
@@ -857,10 +957,10 @@ async fn mysql_query(
         });
     }
     output.send(Update::Columns(columns));
-    let limit = limit.max(1);
+    let page_size = query::RESULT_PAGE_SIZE;
     let mut first_page = Vec::new();
     let mut count = 0;
-    while count < limit {
+    while count < page_size {
         let Some(row) = result.next().await? else {
             break;
         };
@@ -873,37 +973,27 @@ async fn mysql_query(
         output.send(Update::Rows(vec![row]));
         count += 1;
     }
-    let extra = if count == limit {
+    let extra = if count == page_size {
         result.next().await?
     } else {
         None
     };
     let pages = if let Some(first_extra) = extra {
-        let file = tempfile::tempfile().context("无法创建查询结果缓存")?;
-        let mut writer = BufWriter::new(file);
-        let mut offsets = vec![0];
+        let mut cache = ResultPageWriter::new()?;
         for row in first_page {
-            write_cached_row(&mut writer, &row)?;
+            cache.push(&row)?;
         }
         let mut next = Some(first_extra);
         while let Some(row) = next {
             output.received_result();
-            if count.is_multiple_of(limit) {
-                offsets.push(writer.stream_position()?);
-            }
             if let Some(edit) = &mut edit {
                 edit.inspect(&row);
             }
-            write_cached_row(&mut writer, &mysql_row(row))?;
+            cache.push(&mysql_row(row))?;
             count += 1;
             next = result.next().await?;
         }
-        let file = writer.into_inner().map_err(|error| error.into_error())?;
-        Some(Box::new(ResultPages {
-            file,
-            offsets,
-            page_size: limit,
-        }))
+        Some(cache.finish()?)
     } else {
         None
     };
@@ -920,12 +1010,6 @@ async fn mysql_query(
         edit_target,
         ..Outcome::default()
     })
-}
-
-fn write_cached_row(writer: &mut BufWriter<File>, row: &Row) -> Result<()> {
-    serde_json::to_writer(&mut *writer, row)?;
-    writer.write_all(b"\n")?;
-    Ok(())
 }
 
 fn mysql_row(row: MysqlRow) -> Row {
@@ -1153,7 +1237,17 @@ impl RedisSession {
         if verb == "SELECT" {
             self.scan = None;
         }
-        let (columns, rows, count) = redis_rows(&verb, value, limit);
+        let (columns, mut rows, count) = redis_rows(&verb, value, limit);
+        let pages = if rows.len() > query::RESULT_PAGE_SIZE {
+            let mut cache = ResultPageWriter::new()?;
+            for row in &rows {
+                cache.push(row)?;
+            }
+            rows.truncate(query::RESULT_PAGE_SIZE);
+            Some(cache.finish()?)
+        } else {
+            None
+        };
         output.grid(&columns, rows);
         Ok(Outcome {
             message: if count > limit {
@@ -1162,6 +1256,7 @@ impl RedisSession {
                 format!("{count} 条")
             },
             truncated: count > limit,
+            pages,
             database: (verb == "SELECT").then(|| args.first().cloned()).flatten(),
             ..Outcome::default()
         })

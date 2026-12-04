@@ -20,6 +20,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 toml = "0.8"
 tui-textarea = "0.7"
+unicode-segmentation = "1"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
 zeroize = { version = "1", features = ["serde"] }

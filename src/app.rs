@@ -5,7 +5,8 @@ use dbstride::{
     config::{self, Config, Driver, Password, Profile},
     db::{
         Action, CellChange, EditColumn, EditConflict, EditResult, EditTarget, Failure, Grid,
-        Object, Outcome, Pending, ResultPages, Row, Structure, TransactionAction, Update, Worker,
+        Object, Outcome, Pending, ResultPages, Row, SessionKind, Structure, TransactionAction,
+        Update, Worker,
     },
     query,
 };
@@ -175,7 +176,7 @@ pub struct Preview {
     pub object: Object,
     pub pages: Vec<Option<String>>,
     pub next: Option<String>,
-    pub page_size: usize,
+    pub total_pages: Option<usize>,
 }
 
 pub struct Receipt {
@@ -203,6 +204,7 @@ pub struct QueryResult {
     pub running: bool,
     pub pages: Option<Box<ResultPages>>,
     pub page_index: usize,
+    pub key_scan: bool,
     pub edits: ResultEdits,
 }
 
@@ -428,6 +430,7 @@ pub struct View {
     pub objects: Vec<Object>,
     pub expanded: HashSet<String>,
     pub connected: bool,
+    pub browser_connected: bool,
     pub transaction: bool,
     pub autocommit: bool,
     pub database: Option<String>,
@@ -454,6 +457,7 @@ impl Default for View {
             objects: Vec::new(),
             expanded: HashSet::new(),
             connected: false,
+            browser_connected: false,
             transaction: false,
             autocommit: false,
             database: None,
@@ -886,8 +890,10 @@ pub struct Completion {
 
 enum Purpose {
     Connect,
+    BrowserConnect,
     Test,
     Disconnect,
+    BrowserDisconnect,
     Objects,
     Query,
     Sql(usize),
@@ -898,6 +904,22 @@ enum Purpose {
     Scan,
     Suggest,
 }
+
+impl Purpose {
+    fn session_kind(&self) -> SessionKind {
+        match self {
+            Self::BrowserConnect
+            | Self::BrowserDisconnect
+            | Self::Objects
+            | Self::Structure(_)
+            | Self::Preview
+            | Self::Scan
+            | Self::Suggest => SessionKind::Browser,
+            _ => SessionKind::Editor,
+        }
+    }
+}
+
 struct Job {
     owner: String,
     purpose: Purpose,
@@ -980,7 +1002,9 @@ impl App {
     }
 
     pub fn is_connected(&self, name: &str) -> bool {
-        self.views.get(name).is_some_and(|view| view.connected)
+        self.views
+            .get(name)
+            .is_some_and(|view| view.browser_connected)
     }
 
     pub fn view(&self) -> Option<&View> {
@@ -995,7 +1019,7 @@ impl App {
     pub fn cancellable(&self) -> bool {
         self.job
             .as_ref()
-            .is_some_and(|job| !matches!(job.purpose, Purpose::Disconnect))
+            .is_some_and(|job| matches!(job.purpose, Purpose::Sql(_) | Purpose::Query))
     }
 
     pub fn sidebar_items(&self) -> Vec<SidebarItem> {
@@ -1036,16 +1060,28 @@ impl App {
         self.views.entry(name.into()).or_default();
         self.completion = None;
         self.notice.clear();
-        if connect && !self.view().is_some_and(|view| view.connected) {
-            self.start(Action::Connect, Purpose::Connect);
-        } else if connect
-            && !self.busy()
-            && self
-                .profile()
-                .is_some_and(|profile| profile.driver == Driver::Mysql)
-            && self.view().is_some_and(|view| view.objects.is_empty())
-        {
-            self.start(Action::Objects, Purpose::Objects);
+        if connect {
+            self.connect_profile();
+        }
+    }
+
+    fn connect_profile(&mut self) {
+        match self.view() {
+            Some(view) if !view.browser_connected => {
+                self.start(Action::Connect, Purpose::BrowserConnect);
+            }
+            Some(view) if !view.connected => self.start(Action::Connect, Purpose::Connect),
+            Some(view)
+                if view.objects.is_empty()
+                    && self
+                        .profile()
+                        .is_some_and(|profile| profile.driver == Driver::Mysql)
+                    && !self.busy() =>
+            {
+                self.start(Action::Objects, Purpose::Objects);
+            }
+            None => self.notice = "请先新建连接（F2）".into(),
+            _ => {}
         }
     }
 
@@ -1069,6 +1105,11 @@ impl App {
         let secret = self.secrets.get(&owner).cloned();
         let view = self.views.get_mut(&owner).expect("job owner has a view");
         if matches!(purpose, Purpose::Query | Purpose::Preview | Purpose::Scan) {
+            let page_index = if matches!(action, Action::Scan(None)) {
+                view.result.page_index + 1
+            } else {
+                0
+            };
             let edits = if matches!(purpose, Purpose::Preview) {
                 let mut edits = std::mem::take(&mut view.result.edits);
                 edits.saved.clear();
@@ -1076,12 +1117,16 @@ impl App {
             } else {
                 ResultEdits::default()
             };
-            view.result = QueryResult::default();
-            view.result.edits = edits;
+            view.result = QueryResult {
+                page_index,
+                key_scan: matches!(purpose, Purpose::Scan),
+                edits,
+                ..QueryResult::default()
+            };
             view.script = ScriptResults::default();
         }
         let status = match purpose {
-            Purpose::Connect => "正在连接…",
+            Purpose::Connect | Purpose::BrowserConnect => "正在连接…",
             Purpose::Objects => "正在读取对象…",
             Purpose::Suggest => "正在补全…",
             _ => "正在等待…",
@@ -1094,16 +1139,19 @@ impl App {
             result.status = status.into();
         }
         result.running = true;
-        let limit = if matches!(purpose, Purpose::Preview) {
-            view.preview
-                .as_ref()
-                .map_or(view.limit, |preview| preview.page_size)
+        let limit = if matches!(purpose, Purpose::Preview | Purpose::Scan) {
+            query::RESULT_PAGE_SIZE
         } else {
             view.limit
         };
-        let pending = self
-            .worker
-            .start(profile, secret, action, limit, view.timeout);
+        let pending = self.worker.start_in(
+            profile,
+            secret,
+            action,
+            limit,
+            view.timeout,
+            purpose.session_kind(),
+        );
         if self.active.as_ref() == Some(&owner) {
             self.notice.clear();
         }
@@ -1202,23 +1250,33 @@ impl App {
             return;
         }
         let active = self.active.as_deref() == Some(&job.owner);
+        let mysql = self
+            .profile_named(&job.owner)
+            .is_some_and(|profile| profile.driver == Driver::Mysql);
         let Some(view) = self.views.get_mut(&job.owner) else {
             return;
         };
         view.job_result(&job.purpose).running = false;
         let had_transaction = view.transaction;
-        view.connected = connected;
-        if !connected || matches!(job.purpose, Purpose::Connect) {
-            view.database = None;
-        }
-        if !connected {
-            view.transaction = false;
-            view.autocommit = false;
-            view.objects.clear();
-            view.more_keys = false;
-            view.settle_receipts(ReceiptState::Unknown);
-            if let Some(preview) = &mut view.preview {
-                preview.next = None;
+        let browser = job.purpose.session_kind() == SessionKind::Browser;
+        if browser {
+            view.browser_connected = connected;
+            if !connected {
+                view.objects.clear();
+                view.more_keys = false;
+                if let Some(preview) = &mut view.preview {
+                    preview.next = None;
+                }
+            }
+        } else {
+            view.connected = connected;
+            if !connected || matches!(job.purpose, Purpose::Connect) {
+                view.database = None;
+            }
+            if !connected {
+                view.transaction = false;
+                view.autocommit = false;
+                view.settle_receipts(ReceiptState::Unknown);
             }
         }
         if let Purpose::EditCells(tab) = job.purpose {
@@ -1269,7 +1327,7 @@ impl App {
         }
         match result {
             Err(mut error) => {
-                if had_transaction && !connected {
+                if had_transaction && !browser && !connected {
                     error.summary.push_str(" · 事务会话已丢失");
                 }
                 if matches!(job.purpose, Purpose::Sql(_)) {
@@ -1319,14 +1377,16 @@ impl App {
                         }
                     }
                 }
-                if let Some(database) = outcome.database {
-                    view.database = Some(database);
-                }
-                if let Some(state) = outcome.transaction {
-                    view.transaction = state;
-                }
-                if let Some(state) = outcome.autocommit {
-                    view.autocommit = state;
+                if !browser {
+                    if let Some(database) = outcome.database {
+                        view.database = Some(database);
+                    }
+                    if let Some(state) = outcome.transaction {
+                        view.transaction = state;
+                    }
+                    if let Some(state) = outcome.autocommit {
+                        view.autocommit = state;
+                    }
                 }
                 match job.purpose {
                     Purpose::Transaction(
@@ -1363,6 +1423,15 @@ impl App {
                     && let Some(preview) = &mut view.preview
                 {
                     preview.next = outcome.next;
+                    if preview.next.is_none() && !outcome.truncated {
+                        preview.total_pages = Some(
+                            if preview.pages.len() == 1 && view.result.grid.rows.is_empty() {
+                                0
+                            } else {
+                                preview.pages.len()
+                            },
+                        );
+                    }
                 }
                 if matches!(job.purpose, Purpose::Query | Purpose::Scan) {
                     view.more_keys = outcome.more_keys;
@@ -1374,7 +1443,7 @@ impl App {
                         result.grid.rows.clear();
                     }
                 }
-                if matches!(job.purpose, Purpose::Sql(_)) {
+                if matches!(job.purpose, Purpose::Sql(_) | Purpose::Query) {
                     result.pages = outcome.pages;
                 }
                 if !outcome.message.is_empty() {
@@ -1388,6 +1457,25 @@ impl App {
                     result
                         .status
                         .push_str(&format!(" · {} ms", job.started.elapsed().as_millis()));
+                }
+                if matches!(job.purpose, Purpose::Disconnect) && view.browser_connected {
+                    self.start_for(job.owner, Action::Disconnect, Purpose::BrowserDisconnect);
+                    if active && had_transaction {
+                        self.notice = "执行事务会话已断开".into();
+                    }
+                    return;
+                }
+                if matches!(job.purpose, Purpose::BrowserConnect) && !view.connected {
+                    self.start_for(job.owner, Action::Connect, Purpose::Connect);
+                    return;
+                }
+                if matches!(job.purpose, Purpose::Connect | Purpose::BrowserConnect)
+                    && view.browser_connected
+                    && view.objects.is_empty()
+                    && mysql
+                {
+                    self.start_for(job.owner, Action::Objects, Purpose::Objects);
+                    return;
                 }
                 if active {
                     match job.purpose {
@@ -1421,13 +1509,6 @@ impl App {
                                 .into();
                             }
                         }
-                        Purpose::Connect
-                            if self
-                                .profile()
-                                .is_some_and(|profile| profile.driver == Driver::Mysql) =>
-                        {
-                            self.start(Action::Objects, Purpose::Objects);
-                        }
                         Purpose::Disconnect if had_transaction => {
                             if let Some(view) = self.view_mut() {
                                 view.result.status.push_str(" · 事务会话已丢失");
@@ -1441,7 +1522,7 @@ impl App {
     }
 
     fn preview(&mut self, object: Object) {
-        if self.busy() {
+        if self.busy() || !self.view().is_some_and(|view| view.browser_connected) {
             return;
         }
         if self.view().is_some_and(View::unsettled_edits) {
@@ -1454,7 +1535,7 @@ impl App {
                 object: object.clone(),
                 pages: vec![None],
                 next: None,
-                page_size: view.limit,
+                total_pages: None,
             });
             view.more_keys = false;
         }
@@ -1496,7 +1577,7 @@ impl App {
         let Some(view) = self.view_mut() else {
             return;
         };
-        if !view.connected {
+        if !view.browser_connected {
             return;
         }
         if let Some(preview) = &mut view.preview {
@@ -1721,7 +1802,7 @@ impl App {
         values.sort();
         values.dedup();
         values.truncate(8);
-        let connected = view.connected;
+        let connected = view.browser_connected;
         self.focus = Focus::Editor;
         self.completion = Some(Completion {
             prefix,
@@ -1831,7 +1912,7 @@ impl App {
             return false;
         };
         let value = result.edits.value(values, col).0.unwrap_or("NULL");
-        value.contains(['\r', '\n']) || query::preview(value, result.cursor.cell_width) != value
+        query::cell_preview(value, result.cursor.cell_width) != value
     }
 
     fn edit_cell(&mut self, row: usize, col: usize, full: bool) {
@@ -2140,6 +2221,7 @@ impl App {
             self.worker.forget(original);
             if let Some(mut view) = self.views.remove(original) {
                 view.connected = false;
+                view.browser_connected = false;
                 view.transaction = false;
                 view.autocommit = false;
                 view.objects.clear();
@@ -2214,7 +2296,9 @@ impl App {
     }
 
     pub fn manage_items(&self) -> [&'static str; 3] {
-        let connected = self.view().is_some_and(|view| view.connected);
+        let connected = self
+            .view()
+            .is_some_and(|view| view.connected || view.browser_connected);
         [
             if connected { "断开连接" } else { "重连" },
             "清除凭据",
@@ -2273,7 +2357,10 @@ impl App {
             0 if self.view().is_some_and(|view| view.connected) => {
                 self.start(Action::Disconnect, Purpose::Disconnect)
             }
-            0 => self.start(Action::Connect, Purpose::Connect),
+            0 if self.view().is_some_and(|view| view.browser_connected) => {
+                self.start(Action::Disconnect, Purpose::BrowserDisconnect)
+            }
+            0 => self.connect_profile(),
             1 => self.modal = Some(Modal::Confirm(Confirmation::Credentials)),
             2 => self.modal = Some(Modal::Confirm(Confirmation::Remove)),
             _ => {}
@@ -2653,9 +2740,7 @@ impl App {
             KeyCode::F(2) => Some(Click::New),
             KeyCode::F(3) => Some(Click::Edit),
             KeyCode::F(4) => {
-                if !self.view().is_some_and(|view| view.connected) {
-                    self.start(Action::Connect, Purpose::Connect);
-                }
+                self.connect_profile();
                 return;
             }
             KeyCode::F(5) if key.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -3185,7 +3270,7 @@ impl App {
                     .into();
                 }
             }
-            Click::Stop => {
+            Click::Stop if self.cancellable() => {
                 if let Some(job) = &mut self.job {
                     if matches!(job.purpose, Purpose::Sql(_))
                         && let Some(view) = self.views.get_mut(&job.owner)
@@ -3209,7 +3294,7 @@ impl App {
             Click::Structure => {
                 if let Some(object) = self
                     .view()
-                    .filter(|view| view.connected)
+                    .filter(|view| view.browser_connected)
                     .and_then(|view| view.preview.as_ref())
                     .map(|preview| preview.object.clone())
                 {
@@ -3225,7 +3310,7 @@ impl App {
                 if self
                     .profile()
                     .is_some_and(|profile| profile.driver == Driver::Redis)
-                    && let Some(view) = self.view().filter(|view| view.connected)
+                    && let Some(view) = self.view().filter(|view| view.browser_connected)
                 {
                     self.modal = Some(Modal::Filter(view.prefix.clone()));
                 }
@@ -3234,7 +3319,7 @@ impl App {
                 if self
                     .profile()
                     .is_some_and(|profile| profile.driver == Driver::Mysql)
-                    && self.view().is_some_and(|view| view.connected)
+                    && self.view().is_some_and(|view| view.browser_connected)
                 {
                     self.start(Action::Objects, Purpose::Objects);
                 }

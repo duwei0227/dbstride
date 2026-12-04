@@ -11,6 +11,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
+    symbols::border,
     text::{Line, Span},
     widgets::{
         Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row as TableRow, Table, Wrap,
@@ -27,6 +28,17 @@ const RESULT_HEADER: Style = Style::new()
     .add_modifier(Modifier::BOLD);
 const RESULT_STRIPE: Style = Style::new().fg(Color::White).bg(Color::Indexed(235));
 const RESULT_GRID_LINE: Style = Style::new().fg(Color::Indexed(244)).bg(Color::Reset);
+// These marks occupy one cell even in terminals that treat box-drawing glyphs as wide.
+const RESULT_BORDER: border::Set = border::Set {
+    top_left: "+",
+    top_right: "+",
+    bottom_left: "+",
+    bottom_right: "+",
+    vertical_left: "|",
+    vertical_right: "|",
+    horizontal_top: "-",
+    horizontal_bottom: "-",
+};
 const SELECTED: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
 const AMBER: Color = Color::Indexed(214);
 const PENDING_CELL: Style = Style::new().fg(AMBER).add_modifier(Modifier::BOLD);
@@ -255,7 +267,7 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         hits,
     );
     let driver = app.profile().map(|profile| profile.driver);
-    let connected = app.view().is_some_and(|view| view.connected);
+    let connected = app.view().is_some_and(|view| view.browser_connected);
     match driver {
         Some(Driver::Mysql) => {
             button(
@@ -314,7 +326,7 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                 database.into()
             };
             let mode = if !view.connected {
-                " · 已断开"
+                " · 执行会话已断开"
             } else if profile.read_only {
                 " · 客户端只读"
             } else {
@@ -380,7 +392,11 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         let left = button_right(
             frame,
             left,
-            "停止等待",
+            if mysql {
+                "取消执行"
+            } else {
+                "停止等待"
+            },
             app.cancellable(),
             false,
             Click::Stop,
@@ -403,7 +419,6 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         ),
         left,
     );
-    let limit = app.view().map_or(20, |view| view.limit);
     let timeout = app
         .view()
         .map_or(query::DEFAULT_TIMEOUT, |view| view.timeout);
@@ -414,15 +429,6 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         !busy && app.active.is_some(),
         false,
         Click::Timeout,
-        hits,
-    );
-    let left = button_right(
-        frame,
-        left,
-        &format!("行数上限 {limit}"),
-        !busy && app.active.is_some(),
-        false,
-        Click::Limit,
         hits,
     );
     if left.width >= 9 {
@@ -483,7 +489,7 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
     if let Some(view) = app.view_mut() {
         draw_results(frame, view, results, focus == Focus::Results, !busy, hits);
     } else {
-        let border = panel("查询结果", focus == Focus::Results);
+        let border = panel("查询结果", focus == Focus::Results).border_set(RESULT_BORDER);
         let area = border.inner(results);
         frame.render_widget(border, results);
         frame.render_widget(Line::styled(default_status, Style::default().fg(DIM)), area);
@@ -539,7 +545,7 @@ fn draw_results(
     ready: bool,
     hits: &mut Hits,
 ) {
-    let border = panel("", focused);
+    let border = panel("", focused).border_set(RESULT_BORDER);
     let inside = border.inner(area);
     frame.render_widget(border, area);
     let result = view.shown_result();
@@ -552,12 +558,9 @@ fn draw_results(
         && !result.grid.rows.is_empty()
         && inside.height >= 4 + u16::from(edit_status);
     let has_footer = result.error.is_none()
-        && (!edit_status || inside.height >= 4)
-        && (reading_results
-            || view.preview.is_some()
-            || view.more_keys
-            || result.truncated
-            || result.pages.is_some());
+        && result.receipt.is_none()
+        && inside.height >= 4 + u16::from(edit_status)
+        && (reading_results || (!result.running && !result.grid.columns.is_empty()));
     let result_ready = if view.script.tabs.is_empty() {
         ready
     } else {
@@ -595,7 +598,7 @@ fn draw_results(
                 frame,
                 right_of(heading, title_width),
                 "表结构",
-                view.connected && ready,
+                view.browser_connected && ready,
                 false,
                 Click::Structure,
                 hits,
@@ -615,7 +618,7 @@ fn draw_results(
                 frame,
                 left,
                 "下一页",
-                cached.map_or(ready && view.connected, |total| {
+                cached.map_or(ready && view.browser_connected, |total| {
                     result.page_index + 1 < total
                 }),
                 false,
@@ -628,7 +631,7 @@ fn draw_results(
                 frame,
                 left,
                 "上一页",
-                cached.map_or(ready && view.connected, |_| result.page_index > 0),
+                cached.map_or(ready && view.browser_connected, |_| result.page_index > 0),
                 false,
                 Click::Previous,
                 hits,
@@ -636,18 +639,32 @@ fn draw_results(
         }
         let mut label = if reading_results {
             "仍在读取后续结果…".into()
-        } else if let Some(total) = cached {
-            let current = result.page_index + 1;
+        } else {
+            let (current, total) = if let Some(preview) = page {
+                (preview.pages.len(), preview.total_pages)
+            } else if result.key_scan {
+                let current = result.page_index + 1;
+                let total =
+                    (!view.more_keys).then_some(if current == 1 && result.grid.rows.is_empty() {
+                        0
+                    } else {
+                        current
+                    });
+                (current, total)
+            } else {
+                (
+                    result.page_index + 1,
+                    cached.or(Some(usize::from(!result.grid.rows.is_empty()))),
+                )
+            };
+            let current = if total == Some(0) { 0 } else { current };
+            let total = total.map_or_else(|| "?".into(), |total| total.to_string());
             let label = format!("第 {current} / {total} 页");
             if label.width() <= usize::from(left.width) {
                 label
             } else {
                 format!("{current}/{total}")
             }
-        } else {
-            page.map_or_else(String::new, |preview| {
-                format!("第 {} 页", preview.pages.len())
-            })
         };
         if result.truncated {
             if !label.is_empty() {
@@ -1021,11 +1038,9 @@ fn draw_result_grid_lines(frame: &mut Frame, inner: Rect, widths: &[u16], header
     let left = inner.x - 1;
     let runs: Vec<_> = widths
         .iter()
-        .map(|&width| "─".repeat(usize::from(width)))
+        .map(|&width| RESULT_BORDER.horizontal_top.repeat(usize::from(width)))
         .collect();
-    let top = format!("┌{}┐", runs.join("┬"));
-    let divider = format!("├{}┤", runs.join("┼"));
-    let bottom = format!("└{}┘", runs.join("┴"));
+    let divider = format!("+{}+", runs.join("+"));
     let edges: Vec<_> = std::iter::once(left)
         .chain(widths.iter().scan(inner.x, |x, width| {
             let edge = *x + width;
@@ -1034,18 +1049,18 @@ fn draw_result_grid_lines(frame: &mut Frame, inner: Rect, widths: &[u16], header
         }))
         .collect();
     let buffer = frame.buffer_mut();
-    buffer.set_string(left, inner.y - 1, top, RESULT_GRID_LINE);
+    buffer.set_string(left, inner.y - 1, &divider, RESULT_GRID_LINE);
     let first_divider = inner.y + header_height;
     for y in inner.y..inner.bottom() {
         if y >= first_divider && (y - first_divider) % 2 == 0 {
             buffer.set_string(left, y, &divider, RESULT_GRID_LINE);
         } else {
             for &x in &edges {
-                buffer.set_string(x, y, "│", RESULT_GRID_LINE);
+                buffer.set_string(x, y, RESULT_BORDER.vertical_left, RESULT_GRID_LINE);
             }
         }
     }
-    buffer.set_string(left, inner.bottom(), bottom, RESULT_GRID_LINE);
+    buffer.set_string(left, inner.bottom(), &divider, RESULT_GRID_LINE);
 }
 
 fn draw_scalar(
@@ -1064,9 +1079,11 @@ fn draw_scalar(
         .first()
         .and_then(Option::as_deref)
         .unwrap_or("NULL");
-    let field_width =
-        (grid.columns[0].width().clamp(10, 24) as u16).min((table.inner.width - 1) / 2);
-    let value_width = (query::preview(value, 26).width().clamp(8, 26) as u16)
+    let field_width = (query::cell_preview(&grid.columns[0], 24)
+        .width()
+        .clamp(10, 24) as u16)
+        .min((table.inner.width - 1) / 2);
+    let value_width = (query::cell_preview(value, 26).width().clamp(8, 26) as u16)
         .min(table.inner.width - field_width - 1);
     let value_style = if focused {
         SELECTED
@@ -1074,8 +1091,11 @@ fn draw_scalar(
         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
     };
     let row = TableRow::new([
-        Cell::from(query::preview(&grid.columns[0], usize::from(field_width))),
-        Cell::from(query::preview(value, usize::from(value_width))).style(value_style),
+        Cell::from(query::cell_preview(
+            &grid.columns[0],
+            usize::from(field_width),
+        )),
+        Cell::from(query::cell_preview(value, usize::from(value_width))).style(value_style),
     ]);
     table.render(
         frame,
@@ -1120,10 +1140,13 @@ fn draw_grid(
                 .iter()
                 .take(20)
                 .filter_map(|row| row.get(col)?.as_ref())
-                .map(|value| query::preview(value, 26).width())
+                .map(|value| query::cell_preview(value, 26).width())
                 .max()
                 .unwrap_or(0);
-            heading.width().max(width).clamp(4, 26) as u16
+            query::cell_preview(heading, 26)
+                .width()
+                .max(width)
+                .clamp(4, 26) as u16
         })
         .collect::<Vec<_>>();
     let has_rows = !grid.rows.is_empty();
@@ -1139,11 +1162,8 @@ fn draw_grid(
         })
         .count();
     let max_left = widths.len() - fitting.max(1);
-    let scrollbar_height = if max_left > 0 && has_rows && area.width >= 4 && area.height >= 6 {
-        if area.height >= 7 { 2 } else { 1 }
-    } else {
-        0
-    };
+    let scrollbar_height =
+        u16::from(max_left > 0 && has_rows && area.width >= 4 && area.height >= 6);
     let [area, scrollbar] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(scrollbar_height)]).areas(area);
     let table = ResultTableLayout::new(area, has_rows);
@@ -1166,7 +1186,7 @@ fn draw_grid(
         .iter()
         .skip(cursor.left)
         .zip(&layout)
-        .map(|(name, width)| Cell::from(query::preview(name, usize::from(*width))));
+        .map(|(name, width)| Cell::from(query::cell_preview(name, usize::from(*width))));
     let mut inline_area = Rect::default();
     let rows = grid
         .rows
@@ -1210,7 +1230,8 @@ fn draw_grid(
                         inline_area = Rect::new(x + u16::from(pending), y, value_width, 1);
                     }
                     x += width + 1;
-                    let value = query::preview(value.unwrap_or("NULL"), usize::from(value_width));
+                    let value =
+                        query::cell_preview(value.unwrap_or("NULL"), usize::from(value_width));
                     if pending {
                         Cell::from(format!("*{value}")).style(style)
                     } else {
@@ -1281,8 +1302,8 @@ fn draw_horizontal_scrollbar(
         Rect::new(area.right() - 1, area.y, 1, area.height),
         Click::ScrollColumn((left + 1).min(max_left)),
     ));
-    buffer.set_string(area.x, area.y, "◀", Style::new().fg(DIM));
-    buffer.set_string(area.right() - 1, area.y, "▶", Style::new().fg(DIM));
+    buffer.set_string(area.x, area.y, "<", Style::new().fg(DIM));
+    buffer.set_string(area.right() - 1, area.y, ">", Style::new().fg(DIM));
 }
 
 fn column_layout(widths: &[u16], width: u16) -> Vec<u16> {
@@ -2206,13 +2227,23 @@ mod editor_tests {
             .unwrap()
             .0;
 
-        app.view_mut().unwrap().connected = true;
+        app.view_mut().unwrap().browser_connected = true;
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         assert!(screen(&terminal).contains("● mysql (10.1.2.3)"));
         assert!(screen(&terminal).contains("○ redis (2001:db8::1)"));
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Click::Refresh))
+        );
+        assert!(
+            !app.hits
+                .iter()
+                .any(|(_, action)| matches!(action, Click::Run))
+        );
         assert_eq!(terminal.backend().buffer()[(row.x, row.y)].fg, Color::Green);
 
-        app.view_mut().unwrap().connected = false;
+        app.view_mut().unwrap().browser_connected = false;
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         assert!(screen(&terminal).contains("○ mysql (10.1.2.3)"));
     }
@@ -2227,7 +2258,7 @@ mod editor_tests {
             ..Profile::default()
         });
         let view = app.view_mut().unwrap();
-        view.connected = true;
+        view.browser_connected = true;
         view.objects = [
             ("mysql", "events"),
             ("mysql", "users"),
@@ -2337,7 +2368,6 @@ mod editor_tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let shown = screen(&terminal);
-        assert!(shown.contains("◀") && shown.contains("▶"));
         assert!(shown.contains("column_00") && !shown.contains("column_19"));
         let first_cell = app
             .hits
@@ -2345,9 +2375,9 @@ mod editor_tests {
             .find_map(|(rect, action)| matches!(action, Click::Detail(0, 0)).then_some(*rect))
             .unwrap();
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(first_cell.right(), first_cell.y)].symbol(), "│");
-        assert_eq!(buffer[(first_cell.right(), first_cell.y - 1)].symbol(), "┼");
-        assert_eq!(buffer[(first_cell.right(), first_cell.y + 1)].symbol(), "┴");
+        assert_eq!(buffer[(first_cell.right(), first_cell.y)].symbol(), "|");
+        assert_eq!(buffer[(first_cell.right(), first_cell.y - 1)].symbol(), "+");
+        assert_eq!(buffer[(first_cell.right(), first_cell.y + 1)].symbol(), "+");
         assert!(!app.hits.iter().any(|(rect, action)| {
             matches!(action, Click::Detail(..))
                 && rect.contains((first_cell.right(), first_cell.y).into())
@@ -2362,9 +2392,15 @@ mod editor_tests {
                 .unwrap()
         };
         let track = get_track(&app);
+        assert_eq!(buffer[(track.area.x - 1, track.area.y)].symbol(), "<");
+        assert_eq!(buffer[(track.area.right(), track.area.y)].symbol(), ">");
+        assert!(
+            (track.area.x..track.area.right())
+                .all(|x| { buffer[(x, track.area.bottom() + 1)].symbol() == "-" })
+        );
         let thumb = track.thumb();
-        assert_eq!(thumb.height, 2);
-        assert_eq!(buffer[(thumb.x, thumb.bottom() - 1)].bg, ACCENT);
+        assert_eq!(thumb.height, 1);
+        assert_eq!(buffer[(thumb.x, thumb.y)].bg, ACCENT);
         let send_mouse = |app: &mut App, kind, column, row| {
             app.on_event(Event::Mouse(MouseEvent {
                 kind,
@@ -2378,7 +2414,7 @@ mod editor_tests {
             &mut app,
             MouseEventKind::Down(MouseButton::Left),
             grab,
-            thumb.bottom() - 1,
+            thumb.y,
         );
         assert_eq!(app.view().unwrap().result.cursor.left, 0);
         let mut previous = 0;
@@ -2419,7 +2455,7 @@ mod editor_tests {
             &mut app,
             MouseEventKind::Down(MouseButton::Left),
             track.area.x,
-            thumb.bottom() - 1,
+            thumb.y,
         );
         assert_eq!(app.view().unwrap().result.cursor.left, 0);
     }
@@ -2706,11 +2742,12 @@ mod editor_tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         let view = app.view_mut().unwrap();
         view.result.grid.columns = vec!["Database".into()];
-        view.result.grid.rows = vec![vec![Some("app".into())], vec![Some("sys".into())]];
+        view.result.grid.rows = vec![vec![Some("app".into())], vec![Some("中文".into())]];
         view.result.status = "2 行".into();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let shown = screen(&terminal);
-        assert!(shown.contains("Database") && shown.contains("sys"));
+        assert!(shown.contains("Database") && shown.contains('中') && shown.contains('文'));
+        assert!(shown.contains("第 1 / 1 页"));
         assert!(!shown.contains("2 行"));
         let first_cell = app
             .hits
@@ -2724,12 +2761,13 @@ mod editor_tests {
         let padding = &buffer[(first_cell.x, first_cell.y - 2)];
         assert_eq!(padding.symbol(), " ");
         assert_eq!(padding.bg, title.bg);
-        assert_eq!(buffer[(first_cell.x - 1, first_cell.y - 4)].symbol(), "┌");
-        assert_eq!(buffer[(first_cell.x, first_cell.y - 1)].symbol(), "─");
+        assert_eq!(buffer[(first_cell.x - 1, first_cell.y - 4)].symbol(), "+");
+        assert_eq!(buffer[(first_cell.x, first_cell.y - 1)].symbol(), "-");
         assert_eq!(buffer[(first_cell.x, first_cell.y)].symbol(), "a");
-        assert_eq!(buffer[(first_cell.x - 1, first_cell.y + 1)].symbol(), "├");
-        assert_eq!(buffer[(first_cell.x, first_cell.y + 2)].symbol(), "s");
-        assert_eq!(buffer[(first_cell.x - 1, first_cell.y + 3)].symbol(), "└");
+        assert_eq!(buffer[(first_cell.x - 1, first_cell.y + 1)].symbol(), "+");
+        assert_eq!(buffer[(first_cell.x, first_cell.y + 2)].symbol(), "中");
+        assert_eq!(buffer[(first_cell.x + 2, first_cell.y + 2)].symbol(), "文");
+        assert_eq!(buffer[(first_cell.x - 1, first_cell.y + 3)].symbol(), "+");
 
         let view = app.view_mut().unwrap();
         view.result.grid.columns = vec!["user_count".into()];
@@ -2752,6 +2790,7 @@ mod editor_tests {
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let shown = screen(&terminal);
         assert!(shown.contains("user_count") && shown.contains("没有匹配的数据"));
+        assert!(shown.contains("第 0 / 0 页"));
 
         let view = app.view_mut().unwrap();
         view.connected = true;

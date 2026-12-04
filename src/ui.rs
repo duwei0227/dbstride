@@ -565,9 +565,11 @@ fn draw_results(
     } else {
         !result.running
     };
-    let [heading, body, footer, cell_status] = Layout::vertical([
+    let footer_gap = u16::from(has_footer && edit_status && inside.height >= 12);
+    let [heading, body, _, footer, cell_status] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(u16::from(!edit_status || inside.height >= 3)),
+        Constraint::Length(footer_gap),
         Constraint::Length(u16::from(has_footer)),
         Constraint::Length(u16::from(edit_status)),
     ])
@@ -608,7 +610,7 @@ fn draw_results(
     }
 
     if has_footer {
-        let mut left = footer;
+        let mut page_status = right_of(footer, 1);
         let page = view.preview.as_ref();
         let cached = result.pages.as_ref().map(|pages| pages.page_count());
         let numbered = result
@@ -618,33 +620,33 @@ fn draw_results(
             .or(cached);
         let can_page = result.sql_pagination.is_none() || (ready && view.connected);
         if numbered.is_some_and(|total| total > 1)
-            || page.is_some_and(|preview| preview.has_next)
-            || view.more_keys
-        {
-            left = button_right(
-                frame,
-                left,
-                "下一页",
-                numbered.map_or(ready && view.browser_connected, |total| {
-                    can_page && result.page_index + 1 < total
-                }),
-                false,
-                Click::Next,
-                hits,
-            );
-        }
-        if numbered.is_some_and(|total| total > 1)
             || page.is_some_and(|preview| preview.pages.len() > 1)
         {
-            left = button_right(
+            page_status = button(
                 frame,
-                left,
+                page_status,
                 "上一页",
                 numbered.map_or(ready && view.browser_connected, |_| {
                     can_page && result.page_index > 0
                 }),
                 false,
                 Click::Previous,
+                hits,
+            );
+        }
+        if numbered.is_some_and(|total| total > 1)
+            || page.is_some_and(|preview| preview.has_next)
+            || view.more_keys
+        {
+            page_status = button(
+                frame,
+                page_status,
+                "下一页",
+                numbered.map_or(ready && view.browser_connected, |total| {
+                    can_page && result.page_index + 1 < total
+                }),
+                false,
+                Click::Next,
                 hits,
             );
         }
@@ -675,7 +677,7 @@ fn draw_results(
             let current = if total == Some(0) { 0 } else { current };
             let total = total.map_or_else(|| "?".into(), |total| total.to_string());
             let label = format!("第 {current} / {total} 页");
-            if label.width() <= usize::from(left.width) {
+            if label.width() <= usize::from(page_status.width) {
                 label
             } else {
                 format!("{current}/{total}")
@@ -688,8 +690,8 @@ fn draw_results(
             label.push_str("结果已截断");
         }
         frame.render_widget(
-            Line::raw(query::preview(&label, usize::from(left.width))),
-            left,
+            Line::raw(query::preview(&label, usize::from(page_status.width))),
+            page_status,
         );
     }
 
@@ -798,7 +800,10 @@ fn draw_results(
         draw_edit_status(
             frame,
             result,
-            cell_status,
+            Rect {
+                width: cell_status.width.saturating_sub(1),
+                ..cell_status
+            },
             transaction_ready && result_ready,
             edit_ready && result_ready,
             ready && result_ready,
@@ -1286,7 +1291,10 @@ fn draw_grid(
             - 1;
         draw_horizontal_scrollbar(
             frame,
-            scrollbar,
+            Rect {
+                width: scrollbar.width - u16::from(show_vertical),
+                ..scrollbar
+            },
             cursor.left,
             max_left,
             (viewport_width, content_width),
@@ -2561,10 +2569,41 @@ mod editor_tests {
 
     #[test]
     fn vertical_scrollbar_drags_to_the_last_row_without_turning_the_page() {
+        use crate::app::Preview;
         use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use dbstride::db::EditColumn;
 
         let mut app = test_app();
-        app.view_mut().unwrap().result.grid = Grid {
+        let view = app.view_mut().unwrap();
+        view.browser_connected = true;
+        view.connected = true;
+        let object = Object {
+            schema: "example".into(),
+            name: "items".into(),
+            view: false,
+        };
+        view.preview = Some(Preview {
+            object: object.clone(),
+            pages: vec![None],
+            next: Some("20".into()),
+            has_next: true,
+            total_pages: Some(2),
+        });
+        view.result.edits.target = Some(Box::new(EditTarget {
+            object,
+            keys: vec![1],
+            key_columns: vec![EditColumn {
+                name: "column_01".into(),
+                kind: "varchar".into(),
+                nullable: false,
+            }],
+            columns: vec![Some(EditColumn {
+                name: "column_00".into(),
+                kind: "varchar".into(),
+                nullable: false,
+            })],
+        }));
+        view.result.grid = Grid {
             columns: (0..12).map(|col| format!("column_{col:02}")).collect(),
             rows: (0..20)
                 .map(|row| vec![Some(format!("record_{row:02}")); 12])
@@ -2580,9 +2619,27 @@ mod editor_tests {
                 _ => None,
             })
             .unwrap();
-        assert!(app.hits.iter().any(|(_, action)| matches!(
-            action, Click::ScrollTrack(track) if track.axis == ScrollAxis::Horizontal
-        )));
+        let horizontal = app
+            .hits
+            .iter()
+            .find_map(|(_, action)| match action {
+                Click::ScrollTrack(track) if track.axis == ScrollAxis::Horizontal => Some(*track),
+                _ => None,
+            })
+            .unwrap();
+        let next = app
+            .hits
+            .iter()
+            .find_map(|(rect, action)| matches!(action, Click::Next).then_some(*rect))
+            .unwrap();
+        let edit = app
+            .hits
+            .iter()
+            .find_map(|(rect, action)| matches!(action, Click::EditCell).then_some(*rect))
+            .unwrap();
+        assert!(next.right() < edit.x);
+        assert!(next.y > horizontal.area.bottom());
+        assert!(horizontal.area.right() + 1 < track.area.x);
         let thumb = track.thumb();
         assert_eq!(terminal.backend().buffer()[(thumb.x, thumb.y)].bg, ACCENT);
         let mouse = |app: &mut App, kind, column, row| {

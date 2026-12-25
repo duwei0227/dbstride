@@ -572,6 +572,7 @@ dependencies = [
  "crossterm",
  "directories",
  "keyring",
+ "libc",
  "mysql_async",
  "ratatui",
  "redis",

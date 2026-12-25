@@ -206,8 +206,10 @@ pub struct Outcome {
     pub pages: Option<Box<ResultPages>>,
     pub sql_pagination: Option<SqlPagination>,
     pub preview_total_pages: Option<usize>,
+    pub preview_total_rows: Option<usize>,
     pub preview_has_next: bool,
-    returned_rows: Option<usize>,
+    pub returned_rows: Option<usize>,
+    pub reached_default_limit: Option<usize>,
     pub edit_target: Option<Box<EditTarget>>,
     pub edit_result: Option<Box<EditResult>>,
 }
@@ -388,11 +390,24 @@ impl Pending {
 }
 
 type Slot = Arc<Mutex<Option<Session>>>;
+const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_millis(750);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct ProfileSessions {
     editor: Slot,
     browser: Slot,
+}
+
+impl ProfileSessions {
+    async fn close(self) {
+        async fn close_slot(slot: Slot) {
+            if let Some(session) = slot.lock().await.take() {
+                let _ = session.close().await;
+            }
+        }
+        tokio::join!(close_slot(self.editor), close_slot(self.browser));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -425,7 +440,25 @@ impl Worker {
     }
 
     pub fn forget(&mut self, name: &str) {
-        self.slots.remove(name);
+        if let Some(sessions) = self.slots.remove(name) {
+            self.runtime.spawn(sessions.close());
+        }
+    }
+
+    pub fn shutdown(self) {
+        let Self { runtime, slots, .. } = self;
+        let started = std::time::Instant::now();
+        runtime.block_on(async {
+            let mut closing = tokio::task::JoinSet::new();
+            for sessions in slots.into_values() {
+                closing.spawn(sessions.close());
+            }
+            let _ = with_timeout(SHUTDOWN_TIMEOUT, async {
+                while closing.join_next().await.is_some() {}
+            })
+            .await;
+        });
+        runtime.shutdown_timeout(SHUTDOWN_TIMEOUT.saturating_sub(started.elapsed()));
     }
 
     pub fn start(
@@ -505,6 +538,7 @@ impl Worker {
                             )
                             .await?;
                             if test {
+                                let _ = connected.close().await;
                                 return Ok(Outcome {
                                     message: "连接测试成功".into(),
                                     ..Outcome::default()
@@ -518,7 +552,9 @@ impl Worker {
                             })
                         }
                         Action::Disconnect => {
-                            session = None;
+                            if let Some(session) = session.take() {
+                                session.close().await?;
+                            }
                             Ok(Outcome {
                                 message: "已断开".into(),
                                 transaction: Some(false),
@@ -554,6 +590,7 @@ impl Worker {
                 }
             };
             let mut recovered_status = None;
+            let mut close_session = false;
             let mut result = match (executed, stop) {
                 (Some(Err(error)), Some(reason))
                     if matches!(error.downcast_ref::<mysql_async::Error>(),
@@ -569,22 +606,23 @@ impl Worker {
                         recovered_status = mysql_status(conn);
                         Err(Failure::interrupted(reason, timeout))
                     } else {
-                        session = None;
+                        close_session = true;
                         Err(Failure::stopped(reason, timeout, had_session))
                     }
                 }
                 (Some(result), _) => {
-                    if result.as_ref().err().is_some_and(fatal) {
-                        session = None;
-                    }
+                    close_session = result.as_ref().err().is_some_and(fatal);
                     result.map_err(Failure::from)
                 }
                 (None, Some(reason)) => {
-                    session = None;
+                    close_session = true;
                     Err(Failure::stopped(reason, timeout, had_session))
                 }
                 (None, None) => unreachable!(),
             };
+            if close_session && let Some(session) = session.take() {
+                let _ = session.close().await;
+            }
             let mysql_status = match &session {
                 Some(Session::Mysql(conn, _)) => mysql_status(conn),
                 _ => None,
@@ -662,6 +700,19 @@ enum Session {
 }
 
 impl Session {
+    async fn close(self) -> Result<()> {
+        match self {
+            Self::Mysql(conn, _) => {
+                with_timeout(SESSION_CLOSE_TIMEOUT, conn.disconnect())
+                    .await
+                    .context("本地连接已关闭，MySQL 协议断开超时")?
+                    .context("本地连接已关闭，MySQL 协议断开失败")?;
+            }
+            Self::Redis(session) => drop(session),
+        }
+        Ok(())
+    }
+
     async fn connect(profile: &Profile, password: Option<&str>, kind: SessionKind) -> Result<Self> {
         match profile.driver {
             Driver::Mysql => {
@@ -793,6 +844,7 @@ impl Session {
                         && result.returned_rows == Some(limit.max(1))
                     {
                         result.truncated = true;
+                        result.reached_default_limit = Some(limit.max(1));
                     }
                     result
                 };
@@ -1003,17 +1055,16 @@ async fn mysql_preview(
     output.send(Update::Rows(rows));
     output.received_result();
     let edit_target = edit.and_then(mysql_edit::Projection::target);
-    let preview_total_pages = if count_total {
+    let preview_total_rows = if count_total {
         output.send(Update::Counting);
-        mysql_count(conn, format!("SELECT COUNT(*) FROM {table}"))
-            .await?
-            .map(|total| total.div_ceil(limit))
+        mysql_count(conn, format!("SELECT COUNT(*) FROM {table}")).await?
     } else {
         None
     };
     Ok(Outcome {
         message: format!("本页 {count} 行"),
-        preview_total_pages,
+        preview_total_pages: preview_total_rows.map(|total| total.div_ceil(limit)),
+        preview_total_rows,
         preview_has_next: more,
         next: if more { last } else { None },
         edit_target,

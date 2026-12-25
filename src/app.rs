@@ -18,11 +18,34 @@ use std::{
 };
 use tui_textarea::{CursorMove, TextArea};
 
+const MIN_QUERY_EDITOR_HEIGHT: u16 = 5;
+pub const MIN_QUERY_RESULTS_HEIGHT: u16 = 4;
+const DEFAULT_QUERY_RESULTS_HEIGHT: u16 = 12;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Sidebar,
     Editor,
     Results,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionStatus {
+    Disconnected,
+    BrowserOnly,
+    EditorOnly,
+    Connected,
+}
+
+impl ConnectionStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disconnected => "未连接",
+            Self::BrowserOnly => "仅浏览",
+            Self::EditorOnly => "仅执行",
+            Self::Connected => "已连接",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -46,8 +69,10 @@ impl SidebarItem {
 pub enum Click {
     Sidebar(SidebarItem),
     Editor,
+    QueryDivider,
     New,
     Edit,
+    Connect,
     Manage,
     Run,
     RunStatement,
@@ -86,6 +111,7 @@ pub enum Click {
     Test,
     Save,
     Close,
+    ConfirmAction,
     ManageItem(usize),
     Format,
     Raw,
@@ -93,6 +119,49 @@ pub enum Click {
     Scroll(ScrollAxis, usize),
     ScrollTrack(ScrollTrack),
     Suggestion(usize),
+}
+
+impl Click {
+    pub fn shortcut(&self) -> &'static str {
+        match self {
+            Self::Help => "F1",
+            Self::New | Self::Save => "F2",
+            Self::Edit => "F3",
+            Self::Connect => "F4",
+            Self::Run | Self::Test => "F5",
+            Self::RunStatement => "Shift+F5",
+            Self::Limit => "F6",
+            Self::Timeout => "F7",
+            Self::Structure => "F8",
+            Self::Next => "F9",
+            Self::Previous => "Shift+F9",
+            Self::Quit => "F10",
+            Self::Refresh => "F11",
+            Self::Manage => "F12",
+            Self::Stop | Self::Close => "Esc",
+            Self::Complete => "Ctrl+Space",
+            Self::Collapse => "Ctrl+B",
+            Self::Filter => "Ctrl+L",
+            Self::Autocommit => "Ctrl+T",
+            Self::ClearEditor => "Alt+K",
+            Self::Commit => "Alt+C",
+            Self::Rollback => "Alt+R",
+            Self::ReviewEdits => "Alt+V",
+            Self::DiscardEdits => "Alt+D",
+            Self::EditNull => "Alt+0",
+            Self::TogglePassword(_) => "Alt+P",
+            Self::SaveCell | Self::SaveEdits => "Ctrl+S",
+            Self::ErrorDetails => "Ctrl+E",
+            Self::EditCell | Self::EditDetail(..) => "E",
+            Self::ConfirmAction
+            | Self::ConfirmEdits
+            | Self::ConfirmAutocommit
+            | Self::UseCurrentValue => "Enter",
+            Self::Format => "J",
+            Self::Raw => "R",
+            _ => "",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -203,6 +272,7 @@ pub struct Preview {
     pub next: Option<String>,
     pub has_next: bool,
     pub total_pages: Option<usize>,
+    pub total_rows: Option<usize>,
 }
 
 pub struct Receipt {
@@ -227,6 +297,9 @@ pub struct QueryResult {
     pub receipt: Option<Receipt>,
     pub error: Option<Failure>,
     pub truncated: bool,
+    pub elapsed_ms: Option<u128>,
+    pub total_rows: Option<usize>,
+    pub reached_default_limit: Option<usize>,
     pub running: bool,
     pub counting: bool,
     pub pages: Option<Box<ResultPages>>,
@@ -499,11 +572,42 @@ impl Default for View {
 }
 
 impl View {
+    pub fn editor_selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        self.editor
+            .selection_range()
+            .filter(|(start, end)| start != end)
+    }
+
+    pub fn connection_status(&self) -> ConnectionStatus {
+        match (self.browser_connected, self.connected) {
+            (false, false) => ConnectionStatus::Disconnected,
+            (true, false) => ConnectionStatus::BrowserOnly,
+            (false, true) => ConnectionStatus::EditorOnly,
+            (true, true) => ConnectionStatus::Connected,
+        }
+    }
+
     pub fn shown_result(&self) -> &QueryResult {
         self.script
             .tabs
             .get(self.script.selected)
             .map_or(&self.result, |tab| &tab.result)
+    }
+
+    pub fn shown_total_rows(&self) -> Option<usize> {
+        let result = self.shown_result();
+        if result.edits.stale {
+            return None;
+        }
+        if let Some(page) = &result.sql_pagination {
+            Some(page.total_rows)
+        } else if let Some(preview) = &self.preview {
+            preview.total_rows
+        } else if result.key_scan || result.truncated {
+            None
+        } else {
+            result.total_rows.or(Some(result.grid.rows.len()))
+        }
     }
 
     pub fn shown_result_mut(&mut self) -> &mut QueryResult {
@@ -595,6 +699,8 @@ pub enum Modal {
 pub enum Confirmation {
     Remove,
     Credentials,
+    Disconnect,
+    Exit,
 }
 
 #[derive(Clone, Copy)]
@@ -981,9 +1087,31 @@ pub struct App {
     pub exit: bool,
     last_cell_click: Option<(usize, usize, Instant)>,
     scroll_drag: Option<ScrollDrag>,
+    pub query_area: Rect,
+    editor_height_override: Option<u16>,
+    resizing_query: bool,
 }
 
 impl App {
+    pub fn query_editor_height(&self) -> u16 {
+        let height = self.query_area.height;
+        let original = (height / 3).clamp(7, 12);
+        let results_height =
+            (height / 2).clamp(MIN_QUERY_RESULTS_HEIGHT, DEFAULT_QUERY_RESULTS_HEIGHT);
+        let default = (original * 2).min(height.saturating_sub(results_height));
+        self.clamp_query_editor_height(self.editor_height_override.unwrap_or(default))
+    }
+
+    fn clamp_query_editor_height(&self, height: u16) -> u16 {
+        height.clamp(
+            MIN_QUERY_EDITOR_HEIGHT,
+            self.query_area
+                .height
+                .saturating_sub(MIN_QUERY_RESULTS_HEIGHT)
+                .max(MIN_QUERY_EDITOR_HEIGHT),
+        )
+    }
+
     pub fn new(config: Config, path: PathBuf, initial: Option<String>) -> anyhow::Result<Self> {
         let mut app = Self {
             path,
@@ -1004,6 +1132,9 @@ impl App {
             exit: false,
             last_cell_click: None,
             scroll_drag: None,
+            query_area: Rect::default(),
+            editor_height_override: None,
+            resizing_query: false,
         };
         if let Some(name) = initial {
             anyhow::ensure!(
@@ -1036,10 +1167,10 @@ impl App {
             .find(|profile| profile.name == name)
     }
 
-    pub fn is_connected(&self, name: &str) -> bool {
+    pub fn connection_status(&self, name: &str) -> ConnectionStatus {
         self.views
             .get(name)
-            .is_some_and(|view| view.browser_connected)
+            .map_or(ConnectionStatus::Disconnected, View::connection_status)
     }
 
     pub fn view(&self) -> Option<&View> {
@@ -1263,6 +1394,14 @@ impl App {
         updated
     }
 
+    pub fn shutdown(mut self) {
+        if let Some(job) = self.job.take() {
+            let mut pending = job.pending;
+            pending.cancel();
+        }
+        self.worker.shutdown();
+    }
+
     fn run_next_sql(&mut self, owner: String) {
         let script = &mut self
             .views
@@ -1330,6 +1469,33 @@ impl App {
                 view.autocommit = false;
                 view.settle_receipts(ReceiptState::Unknown);
             }
+        }
+        if matches!(
+            job.purpose,
+            Purpose::Disconnect | Purpose::BrowserDisconnect
+        ) {
+            let disconnect_browser =
+                matches!(job.purpose, Purpose::Disconnect) && view.browser_connected;
+            let result_view = view.job_result(&job.purpose);
+            let notice = match result {
+                Ok(outcome) => {
+                    result_view.status = outcome.message;
+                    had_transaction.then_some("执行事务会话已断开".into())
+                }
+                Err(error) => {
+                    result_view.status.clone_from(&error.summary);
+                    let notice = error.summary.clone();
+                    result_view.error = Some(error);
+                    Some(notice)
+                }
+            };
+            if disconnect_browser {
+                self.start_for(job.owner, Action::Disconnect, Purpose::BrowserDisconnect);
+            }
+            if active && let Some(notice) = notice {
+                self.notice = notice;
+            }
+            return;
         }
         if let Purpose::SqlPage { tab, index, grid } = job.purpose {
             match result {
@@ -1497,8 +1663,9 @@ impl App {
                 {
                     preview.next = outcome.next;
                     preview.has_next = outcome.preview_has_next;
-                    if let Some(total) = outcome.preview_total_pages {
-                        preview.total_pages = Some(total);
+                    if let Some(total) = outcome.preview_total_rows {
+                        preview.total_rows = Some(total);
+                        preview.total_pages = outcome.preview_total_pages;
                     } else if !preview.has_next && preview.total_pages.is_none() {
                         preview.total_pages = Some(
                             if preview.pages.len() == 1 && view.result.grid.rows.is_empty() {
@@ -1531,16 +1698,11 @@ impl App {
                     Purpose::Sql(_) | Purpose::Query | Purpose::Preview | Purpose::Scan
                 ) {
                     result.truncated = outcome.truncated;
-                    result
-                        .status
-                        .push_str(&format!(" · {} ms", job.started.elapsed().as_millis()));
-                }
-                if matches!(job.purpose, Purpose::Disconnect) && view.browser_connected {
-                    self.start_for(job.owner, Action::Disconnect, Purpose::BrowserDisconnect);
-                    if active && had_transaction {
-                        self.notice = "执行事务会话已断开".into();
-                    }
-                    return;
+                    result.reached_default_limit = outcome.reached_default_limit;
+                    result.total_rows = outcome.returned_rows;
+                    let elapsed = job.started.elapsed().as_millis();
+                    result.elapsed_ms = Some(elapsed);
+                    result.status.push_str(&format!(" · {elapsed} ms"));
                 }
                 if matches!(job.purpose, Purpose::BrowserConnect) && !view.connected {
                     self.start_for(job.owner, Action::Connect, Purpose::Connect);
@@ -1586,11 +1748,6 @@ impl App {
                                 .into();
                             }
                         }
-                        Purpose::Disconnect if had_transaction => {
-                            if let Some(view) = self.view_mut() {
-                                view.result.status.push_str(" · 事务会话已丢失");
-                            }
-                        }
                         _ => {}
                     }
                 }
@@ -1614,6 +1771,7 @@ impl App {
                 next: None,
                 has_next: false,
                 total_pages: None,
+                total_rows: None,
             });
             view.more_keys = false;
         }
@@ -1751,7 +1909,7 @@ impl App {
         let lines = view.editor.lines();
         let (row, col) = view.editor.cursor();
         let input = lines.join("\n");
-        let selection = view.editor.selection_range().map(|(start, end)| {
+        let selection = view.editor_selection().map(|(start, end)| {
             let (a, b) = (byte_offset(lines, start), byte_offset(lines, end));
             input[a.min(b)..a.max(b)].trim()
         });
@@ -2423,14 +2581,15 @@ impl App {
         }
     }
 
-    pub fn manage_items(&self) -> [&'static str; 3] {
+    pub fn manage_items(&self) -> [&'static str; 4] {
         let connected = self
             .view()
             .is_some_and(|view| view.connected || view.browser_connected);
         [
-            if connected { "断开连接" } else { "重连" },
+            if connected { "断开连接" } else { "连接" },
             "清除凭据",
             "删除连接",
+            "编辑连接",
         ]
     }
 
@@ -2482,21 +2641,47 @@ impl App {
 
     fn execute_manage(&mut self, selected: usize) {
         match selected {
-            0 if self.view().is_some_and(|view| view.connected) => {
-                self.start(Action::Disconnect, Purpose::Disconnect)
-            }
-            0 if self.view().is_some_and(|view| view.browser_connected) => {
-                self.start(Action::Disconnect, Purpose::BrowserDisconnect)
+            0 if self
+                .view()
+                .is_some_and(|view| view.connection_status() != ConnectionStatus::Disconnected) =>
+            {
+                if self
+                    .view()
+                    .is_some_and(|view| view.transaction || view.unsettled_edits())
+                {
+                    self.modal = Some(Modal::Confirm(Confirmation::Disconnect));
+                } else {
+                    self.disconnect_profile();
+                }
             }
             0 => self.connect_profile(),
             1 => self.modal = Some(Modal::Confirm(Confirmation::Credentials)),
             2 => self.modal = Some(Modal::Confirm(Confirmation::Remove)),
+            3 => self.click(Click::Edit),
             _ => {}
         }
     }
 
+    fn disconnect_profile(&mut self) {
+        if let Some(view) = self.view() {
+            if view.connected {
+                self.start(Action::Disconnect, Purpose::Disconnect);
+            } else if view.browser_connected {
+                self.start(Action::Disconnect, Purpose::BrowserDisconnect);
+            }
+        }
+    }
+
     fn confirm(&mut self, target: Confirmation) -> anyhow::Result<()> {
+        if matches!(target, Confirmation::Exit) {
+            self.exit = true;
+            return Ok(());
+        }
         anyhow::ensure!(!self.busy(), "请等待当前操作完成");
+        if matches!(target, Confirmation::Disconnect) {
+            self.disconnect_profile();
+            return Ok(());
+        }
         let Some(profile) = self.profile().cloned() else {
             return Ok(());
         };
@@ -2520,6 +2705,9 @@ impl App {
                     item.password_env = None;
                     item.password = None;
                 }
+            }
+            Confirmation::Disconnect | Confirmation::Exit => {
+                unreachable!("closing sessions does not change configuration");
             }
         }
         self.persist_config(&proposed)?;
@@ -2599,7 +2787,13 @@ impl App {
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         self.scroll_drag = None;
+                        self.resizing_query = false;
                         match hit {
+                            Some(Click::QueryDivider) => {
+                                self.resizing_query = true;
+                                self.completion = None;
+                                self.last_cell_click = None;
+                            }
                             Some(Click::ScrollTrack(track)) => {
                                 self.start_scroll_drag(
                                     track,
@@ -2611,7 +2805,14 @@ impl App {
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) if self.modal.is_none() => {
-                        if let Some(drag) = self.scroll_drag {
+                        if self.resizing_query && !self.query_area.is_empty() {
+                            let height = mouse
+                                .row
+                                .saturating_sub(self.query_area.y)
+                                .saturating_add(1);
+                            self.editor_height_override =
+                                Some(self.clamp_query_editor_height(height));
+                        } else if let Some(drag) = self.scroll_drag {
                             let pointer = drag.track.axis.coordinate(mouse.column, mouse.row);
                             let offset = if pointer == drag.origin_pointer {
                                 drag.origin_offset
@@ -2621,7 +2822,10 @@ impl App {
                             self.scroll_to(drag.track.axis, offset);
                         }
                     }
-                    MouseEventKind::Up(MouseButton::Left) => self.scroll_drag = None,
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        self.scroll_drag = None;
+                        self.resizing_query = false;
+                    }
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                         let dy = if mouse.kind == MouseEventKind::ScrollUp {
                             -3
@@ -2788,6 +2992,7 @@ impl App {
     fn key(&mut self, key: KeyEvent) {
         self.last_cell_click = None;
         self.scroll_drag = None;
+        self.resizing_query = false;
         if key.code == KeyCode::F(10)
             || (key.code == KeyCode::Char('c')
                 && key.modifiers == KeyModifiers::CONTROL
@@ -2835,6 +3040,9 @@ impl App {
             .is_some_and(|view| view.shown_result().edits.inline.is_some())
         {
             match key.code {
+                KeyCode::Char('0') if key.modifiers == KeyModifiers::ALT => {
+                    self.click(Click::EditNull);
+                }
                 KeyCode::Esc => {
                     self.finish_inline(false);
                 }
@@ -2875,10 +3083,7 @@ impl App {
             KeyCode::F(1) => Some(Click::Help),
             KeyCode::F(2) => Some(Click::New),
             KeyCode::F(3) => Some(Click::Edit),
-            KeyCode::F(4) => {
-                self.connect_profile();
-                return;
-            }
+            KeyCode::F(4) => Some(Click::Connect),
             KeyCode::F(5) if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 Some(Click::RunStatement)
             }
@@ -2914,6 +3119,17 @@ impl App {
             }
             KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(Click::Collapse)
+            }
+            KeyCode::Char('k') if key.modifiers == KeyModifiers::ALT => Some(Click::ClearEditor),
+            KeyCode::Char(ch @ ('c' | 'r' | 'v' | 'd'))
+                if key.modifiers == KeyModifiers::ALT && self.focus == Focus::Results =>
+            {
+                Some(match ch {
+                    'c' => Click::Commit,
+                    'r' => Click::Rollback,
+                    'v' => Click::ReviewEdits,
+                    _ => Click::DiscardEdits,
+                })
             }
             KeyCode::Esc if self.cancellable() => Some(Click::Stop),
             _ => None,
@@ -3005,6 +3221,8 @@ impl App {
     fn request_exit(&mut self) {
         if self.views.values().any(View::unsettled_edits) {
             self.notice = "请先在结果状态栏保存或放弃修改，再退出".into();
+        } else if self.busy() || self.views.values().any(|view| view.transaction) {
+            self.modal = Some(Modal::Confirm(Confirmation::Exit));
         } else {
             self.exit = true;
         }
@@ -3048,6 +3266,16 @@ impl App {
         match modal {
             Modal::Form(mut form) => {
                 match key.code {
+                    KeyCode::Char('p') if key.modifiers == KeyModifiers::ALT => {
+                        if let Some(index) = form
+                            .fields()
+                            .iter()
+                            .position(|field| matches!(field, Field::Password))
+                        {
+                            form.select(index);
+                            form.password_visible = !form.password_visible;
+                        }
+                    }
                     KeyCode::F(5) => self.test_form(&mut form),
                     KeyCode::Enter if form.fields()[form.selected].choices().is_some() => {
                         form.input(key)
@@ -3112,12 +3340,23 @@ impl App {
                 self.modal = Some(Modal::Detail(detail));
             }
             Modal::CellEditor(mut editor) => {
-                if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    if self.stage_cell(&mut editor) {
-                        return;
+                match key.code {
+                    KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        if self.stage_cell(&mut editor) {
+                            return;
+                        }
                     }
-                } else {
-                    editor.input(key);
+                    KeyCode::Char('0') if key.modifiers == KeyModifiers::ALT && editor.nullable => {
+                        editor.null = !editor.null;
+                        editor.error.clear();
+                    }
+                    KeyCode::Char(ch @ ('j' | 'r'))
+                        if key.modifiers == KeyModifiers::ALT
+                            && editor.kind.eq_ignore_ascii_case("json") =>
+                    {
+                        editor.format_json(ch == 'j');
+                    }
+                    _ => editor.input(key),
                 }
                 self.modal = Some(Modal::CellEditor(editor));
             }
@@ -3153,7 +3392,13 @@ impl App {
                     .min(max);
                 self.modal = Some(Modal::ReviewEdits { confirm, scroll });
             }
-            Modal::EditConflict(conflict) => self.modal = Some(Modal::EditConflict(conflict)),
+            Modal::EditConflict(conflict) => {
+                if key.code == KeyCode::Enter && conflict.current.is_some() {
+                    self.rebase_conflict(*conflict);
+                } else {
+                    self.modal = Some(Modal::EditConflict(conflict));
+                }
+            }
             Modal::ConfirmEditCommit => {
                 if key.code == KeyCode::Enter {
                     self.execute_transaction(TransactionAction::Commit);
@@ -3163,12 +3408,26 @@ impl App {
             }
             Modal::Manage(mut selected) => {
                 match key.code {
+                    KeyCode::Char(digit @ '1'..='3') if key.modifiers.is_empty() => {
+                        self.execute_manage(usize::from(digit as u8 - b'1'));
+                        return;
+                    }
+                    KeyCode::F(3) => {
+                        self.click(Click::Edit);
+                        return;
+                    }
+                    KeyCode::F(4) => {
+                        self.connect_profile();
+                        return;
+                    }
                     KeyCode::Enter => {
                         self.execute_manage(selected);
                         return;
                     }
                     KeyCode::Up => selected = selected.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % 3,
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected = (selected + 1) % self.manage_items().len()
+                    }
                     _ => {}
                 }
                 self.modal = Some(Modal::Manage(selected));
@@ -3256,6 +3515,13 @@ impl App {
                 Click::ManageItem(index) => {
                     self.modal = None;
                     self.execute_manage(index);
+                }
+                Click::Connect if matches!(self.modal, Some(Modal::Manage(_))) => {
+                    self.modal = None;
+                    self.connect_profile();
+                }
+                Click::ConfirmAction => {
+                    self.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                 }
                 Click::ConfirmAutocommit
                     if matches!(self.modal, Some(Modal::EnableAutocommit { .. })) =>
@@ -3359,6 +3625,7 @@ impl App {
                     self.modal = Some(Modal::Form(Box::new(Form::new(Some(profile)))));
                 }
             }
+            Click::Connect => self.connect_profile(),
             Click::Manage => {
                 if self.active.is_some() {
                     self.modal = Some(Modal::Manage(0));
@@ -3401,6 +3668,9 @@ impl App {
             Click::DiscardEdits if !self.busy() => {
                 if let Some(view) = self.view_mut() {
                     let edits = &mut view.shown_result_mut().edits;
+                    if edits.drafts.is_empty() {
+                        return;
+                    }
                     edits.drafts.clear();
                     edits.status = if edits.stale {
                         "已放弃修改 · 请重新查询"

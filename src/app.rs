@@ -831,7 +831,7 @@ impl Form {
             Field::Database => self.profile.database.clone(),
             Field::Username => self.profile.username.clone(),
             Field::Password if self.password_visible => self.secret.to_string(),
-            Field::Password => "•".repeat(self.secret.chars().count()),
+            Field::Password => "*".repeat(self.secret.chars().count()),
             Field::Ca => self.ca.clone(),
             _ => String::new(),
         }
@@ -4052,7 +4052,10 @@ mod form_tests {
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();
-            assert_eq!(buffer[(eye.x + 1, eye.y)].symbol(), "👁️");
+            assert_eq!(
+                buffer[(eye.x + 1, eye.y)].symbol(),
+                if visible { "隐" } else { "显" }
+            );
             let row_area = app
                 .hits
                 .iter()
@@ -4066,7 +4069,7 @@ mod form_tests {
                 + 1;
             assert_eq!(
                 buffer[(input_start, eye.y)].symbol(),
-                if visible { "測" } else { "•" }
+                if visible { "測" } else { "*" }
             );
             let Some(Modal::Form(form)) = &app.modal else {
                 panic!("expected the connection form");

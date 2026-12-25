@@ -14,13 +14,11 @@ use ratatui::{
     style::{Color, Modifier, Style},
     symbols::border,
     text::{Line, Span},
-    widgets::{
-        Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row as TableRow, Table, Wrap,
-    },
+    widgets::{Block, Borders, Cell, Clear, Padding, Paragraph, Row as TableRow, Table, Wrap},
 };
 use unicode_width::UnicodeWidthStr;
 
-const ACCENT: Color = Color::Cyan;
+const ACCENT: Color = Color::LightCyan;
 const DIM: Color = Color::Gray;
 const INPUT_BACKGROUND: Color = Color::Indexed(236);
 const RESULT_HEADER: Style = Style::new()
@@ -30,7 +28,7 @@ const RESULT_HEADER: Style = Style::new()
 const RESULT_STRIPE: Style = Style::new().fg(Color::White).bg(Color::Indexed(235));
 const RESULT_GRID_LINE: Style = Style::new().fg(Color::Indexed(244)).bg(Color::Reset);
 // These marks occupy one cell even in terminals that treat box-drawing glyphs as wide.
-const RESULT_BORDER: border::Set = border::Set {
+const ASCII_BORDER: border::Set = border::Set {
     top_left: "+",
     top_right: "+",
     bottom_left: "+",
@@ -40,7 +38,14 @@ const RESULT_BORDER: border::Set = border::Set {
     horizontal_top: "-",
     horizontal_bottom: "-",
 };
-const SELECTED: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
+const SELECTION_BACKGROUND: Color = Color::Indexed(18);
+const SELECTED: Style = Style::new()
+    .fg(Color::White)
+    .bg(SELECTION_BACKGROUND)
+    .add_modifier(Modifier::BOLD);
+const BUTTON: Style = Style::new().fg(Color::White).bg(Color::Indexed(238));
+const DISABLED_BUTTON: Style = Style::new().fg(DIM).bg(INPUT_BACKGROUND);
+const ONLINE_STATUS: Style = Style::new().fg(Color::Indexed(232)).bg(Color::Indexed(255));
 const AMBER: Color = Color::Indexed(214);
 const PENDING_CELL: Style = Style::new().fg(AMBER).add_modifier(Modifier::BOLD);
 const SELECTED_PENDING_CELL: Style = PENDING_CELL.fg(Color::Black).bg(AMBER);
@@ -52,7 +57,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.query_area = Rect::default();
     if area.width < 32 || area.height < 12 {
         frame.render_widget(
-            Paragraph::new("请扩大终端窗口 · 退出 F10").wrap(Wrap { trim: true }),
+            Paragraph::new("请扩大终端窗口 | 退出 F10").wrap(Wrap { trim: true }),
             area,
         );
         app.hits.clear();
@@ -64,7 +69,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Constraint::Length(2),
     ])
     .areas(area);
-    frame.render_widget(Line::styled(" dbstride", SELECTED), top);
+    frame.render_widget(
+        Line::styled(
+            " dbstride",
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Rect { width: 9, ..top },
+    );
     let top = button_right(frame, top, "侧栏", true, false, Click::Collapse, &mut hits);
     if let Some(view) = app.view() {
         let status = view.connection_status();
@@ -107,7 +118,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if !app.notice.is_empty() {
         frame.render_widget(
             Line::styled(
-                query::preview(&app.notice, usize::from(message.width)),
+                query::cell_preview(&app.notice, usize::from(message.width)),
                 Style::default().fg(Color::Yellow),
             ),
             message,
@@ -126,6 +137,7 @@ fn panel(label: &str, focused: bool) -> Block<'_> {
     Block::default()
         .title(label)
         .borders(Borders::ALL)
+        .border_set(ASCII_BORDER)
         .border_style(Style::default().fg(if focused { ACCENT } else { DIM }))
 }
 
@@ -175,24 +187,29 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                         .map_or_else(|| profile.host(), |(host, _)| host)
                 });
                 let status = app.connection_status(name);
-                let label = match status {
-                    ConnectionStatus::Connected => ("●", Color::Green),
-                    ConnectionStatus::Disconnected => ("○", DIM),
-                    _ => ("◐", AMBER),
-                };
+                let status_style = match status {
+                    ConnectionStatus::Connected => ONLINE_STATUS,
+                    ConnectionStatus::Disconnected => Style::new().fg(DIM),
+                    _ => Style::new().fg(AMBER),
+                }
+                .add_modifier(Modifier::BOLD);
                 let status_text = status.label();
-                let available = width.saturating_sub(status_text.width() + 3);
-                let name_label = query::preview(name, available);
-                let address = if name_label.width() + address.width() + 3 <= available {
-                    format!(" ({address})")
+                let name_width = width.saturating_sub(status_text.width() + 4);
+                let name_label = query::cell_preview(name, name_width);
+                let host_width = name_width.saturating_sub(name_label.width() + 3);
+                let name_label = if !address.is_empty() && address.width() <= host_width {
+                    format!(
+                        "{name_label} ({})",
+                        query::cell_preview(address, host_width)
+                    )
                 } else {
-                    String::new()
+                    name_label
                 };
+                let gap = name_width.saturating_sub(name_label.width()) + 2;
                 (
                     Line::from(vec![
-                        Span::styled(label.0, Style::new().fg(label.1).bg(Color::Black)),
-                        Span::raw(format!(" {name_label}{address} ")),
-                        Span::styled(status_text, Style::new().fg(label.1)),
+                        Span::raw(format!(" {name_label}{}", " ".repeat(gap))),
+                        Span::styled(status_text, status_style),
                     ]),
                     app.active.as_ref() == Some(name),
                 )
@@ -200,13 +217,16 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             SidebarItem::Schema(name) => {
                 let expanded = app.view().is_some_and(|view| view.expanded.contains(name));
                 let branch = if last_schema == Some(name) {
-                    "└─"
+                    "`-"
                 } else {
-                    "├─"
+                    "+-"
                 };
-                let arrow = if expanded { "▾" } else { "▸" };
+                let arrow = if expanded { "-" } else { "+" };
                 (
-                    Line::raw(query::preview(&format!("  {branch} {arrow} {name}"), width)),
+                    Line::raw(query::cell_preview(
+                        &format!("  {branch} {arrow} {name}"),
+                        width,
+                    )),
                     false,
                 )
             }
@@ -218,16 +238,16 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                 let guide = if last_schema == Some(&object.schema) {
                     " "
                 } else {
-                    "│"
+                    "|"
                 };
                 let branch = if matches!(items.get(index + 1), Some(SidebarItem::Object(next)) if next.schema == object.schema)
                 {
-                    "├─"
+                    "+-"
                 } else {
-                    "└─"
+                    "`-"
                 };
                 (
-                    Line::raw(query::preview(
+                    Line::raw(query::cell_preview(
                         &format!("  {guide}  {branch} {}", object.name),
                         width,
                     )),
@@ -302,6 +322,102 @@ fn execution_database(profile: &Profile, view: &View) -> String {
     }
 }
 
+fn editor_endpoint(app: &App, width: usize) -> String {
+    let (Some(profile), Some(view)) = (app.profile(), app.view()) else {
+        return "未选择连接".into();
+    };
+    let database = execution_database(profile, view);
+    let mode = if view.transaction {
+        " | 事务中"
+    } else if !view.connected {
+        " | 执行已断开"
+    } else if profile.read_only {
+        " | 只读"
+    } else {
+        ""
+    };
+    let available = width.saturating_sub(mode.width() + 3);
+    let database_width = if database.width() + profile.name.width() <= available {
+        database.width()
+    } else {
+        database.width().min(available.div_ceil(2))
+    };
+    let name_width = available.saturating_sub(database_width);
+    let database = query::cell_preview(&database, database_width);
+    let name = query::cell_preview(&profile.name, name_width);
+    format!("{database} | {name}{mode}")
+}
+
+struct ToolbarButton<'a> {
+    label: &'a str,
+    action: Click,
+    enabled: bool,
+    primary: bool,
+}
+
+impl<'a> ToolbarButton<'a> {
+    fn new(label: &'a str, action: Click, enabled: bool) -> Self {
+        Self {
+            label,
+            action,
+            enabled,
+            primary: false,
+        }
+    }
+
+    fn primary(mut self) -> Self {
+        self.primary = true;
+        self
+    }
+}
+
+fn toolbar_layout(width: u16, buttons: Vec<ToolbarButton<'_>>) -> Vec<(Rect, ToolbarButton<'_>)> {
+    let mut x = 0;
+    let mut y = 0;
+    buttons
+        .into_iter()
+        .filter_map(|button| {
+            let length = button_width(button.label, button.action.shortcut());
+            if length > width {
+                return None;
+            }
+            if x + length > width {
+                x = 0;
+                y += 1;
+            }
+            let rect = Rect::new(x, y, length, 1);
+            x += length + 1;
+            Some((rect, button))
+        })
+        .collect()
+}
+
+fn toolbar_height(buttons: &[(Rect, ToolbarButton<'_>)]) -> u16 {
+    buttons.last().map_or(0, |(rect, _)| rect.bottom())
+}
+
+fn draw_toolbar(
+    frame: &mut Frame,
+    area: Rect,
+    layout: Vec<(Rect, ToolbarButton<'_>)>,
+    hits: &mut Hits,
+) {
+    for (rect, item) in layout
+        .into_iter()
+        .take_while(|(rect, _)| rect.y < area.height)
+    {
+        button(
+            frame,
+            Rect::new(area.x + rect.x, area.y + rect.y, rect.width, rect.height),
+            item.label,
+            item.enabled,
+            item.primary,
+            item.action,
+            hits,
+        );
+    }
+}
+
 fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
     app.query_area = area;
     let [editor, results] = Layout::vertical([
@@ -318,194 +434,135 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
     } else {
         "SQL 编辑器"
     };
-    let title_width = usize::from(editor.width.saturating_sub(4));
-    let endpoint = match (app.profile(), app.view()) {
-        (Some(profile), Some(view)) => {
-            let database = execution_database(profile, view);
-            let mode = if view.transaction {
-                " · 事务中"
-            } else if !view.connected {
-                " · 执行已断开"
-            } else if profile.read_only {
-                " · 只读"
-            } else {
-                ""
-            };
-            let endpoint = format!("{database} · {}{mode}", profile.name);
-            if endpoint.width() <= title_width {
-                endpoint
-            } else {
-                let available = title_width.saturating_sub(mode.width() + 3);
-                let db_width = database.width().min(available.div_ceil(2));
-                let db_label = query::preview(&database, db_width);
-                let name = query::preview(&profile.name, available.saturating_sub(db_width));
-                format!("{db_label} · {name}{mode}")
-            }
-        }
-        _ => "未选择连接".into(),
-    };
-    let title = if title.width() + endpoint.width() + 3 <= title_width {
-        format!("{title} · {endpoint}")
-    } else {
-        query::preview(&endpoint, title_width)
-    };
-    let border = panel(&title, false);
+    let border = panel(title, false);
     let inside = border.inner(editor);
-    frame.render_widget(border, editor);
-    let divider = line_area(editor, editor.height - 1);
-    frame.render_widget(
-        Line::styled("[=]", Style::default().fg(ACCENT)).centered(),
-        divider,
-    );
-    hits.push((divider, Click::QueryDivider));
-
     let mysql = driver == Some(Driver::Mysql);
-    let extra_row = mysql && inside.height >= 4;
-    let compact = mysql && !extra_row;
-    let [heading, options, input, controls] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(u16::from(extra_row)),
-        Constraint::Min(1),
-        Constraint::Length(1),
-    ])
-    .areas(inside);
-
-    let clear_enabled = app.view().is_some_and(|view| !view.editor.is_empty());
-    let checked = app.view().is_some_and(|view| view.autocommit);
-    let autocommit_label = match (inside.width < 34, checked) {
-        (true, true) => "[x] 自动",
-        (true, false) => "[ ] 自动",
-        (false, true) => "[x] 自动提交",
-        (false, false) => "[ ] 自动提交",
-    };
-    let mut settings = controls;
-    if mysql {
-        let actions = if extra_row { options } else { controls };
-        let remaining = button_right(
-            frame,
-            actions,
-            "清空",
-            clear_enabled,
-            false,
-            Click::ClearEditor,
-            hits,
-        );
-        let after_autocommit = button_right(
-            frame,
-            remaining,
-            autocommit_label,
-            app.transaction_available(),
-            false,
-            Click::Autocommit,
-            hits,
-        );
-        if compact {
-            settings = after_autocommit;
-        }
-    }
-
-    let selection = app
+    let compact = inside.height <= 4;
+    let has_selection = app
         .view()
         .is_some_and(|view| view.editor_selection().is_some());
-    let run_label = match (driver, selection) {
+    let run_label = match (driver, has_selection) {
         (_, true) => "执行选区",
         (Some(Driver::Mysql), false) => "执行脚本",
         (Some(Driver::Redis), false) => "执行当前行",
         (None, false) => "执行",
     };
-    let wide_actions = heading.width >= 52;
-    let mut remaining = heading;
-    if wide_actions || !mysql || busy {
-        remaining = button_right(
-            frame,
-            remaining,
-            if mysql && wide_actions {
-                "取消执行"
-            } else if !mysql {
-                "停止等待"
-            } else {
-                "取消"
-            },
-            app.cancellable(),
-            false,
-            Click::Stop,
-            hits,
-        );
-    }
-    if mysql && (wide_actions || !busy) {
-        remaining = button_right(
-            frame,
-            remaining,
-            if wide_actions {
-                "执行当前语句"
-            } else {
-                "当前"
-            },
-            connected && !busy,
-            false,
-            Click::RunStatement,
-            hits,
-        );
-    }
-    if wide_actions || !mysql || !busy {
-        button_right(
-            frame,
-            remaining,
-            run_label,
-            connected && !busy,
-            true,
-            Click::Run,
-            hits,
-        );
-    }
+    let run = ToolbarButton::new(run_label, Click::Run, connected && !busy).primary();
+    let stop = ToolbarButton::new(
+        if mysql {
+            "取消执行"
+        } else {
+            "停止等待"
+        },
+        Click::Stop,
+        app.cancellable(),
+    );
+    let current = ToolbarButton::new(
+        if compact {
+            "当前"
+        } else {
+            "执行当前语句"
+        },
+        Click::RunStatement,
+        connected && !busy,
+    );
+    let execution = match (mysql, compact, busy) {
+        (_, true, true) => vec![stop],
+        (true, true, false) => vec![run, current],
+        (false, true, false) => vec![run],
+        (true, false, _) if inside.width >= 54 => vec![run, current, stop],
+        (true, false, _) => vec![run, stop, current],
+        (false, false, _) => vec![run, stop],
+    };
+    let execution = toolbar_layout(inside.width, execution);
+    let execution_rows = toolbar_height(&execution);
 
     let timeout = app
         .view()
         .map_or(query::DEFAULT_TIMEOUT, |view| view.timeout);
-    let timeout_label = if settings.width < 38 {
+    let timeout = if inside.width < 38 {
         format!("{timeout}s")
     } else {
         format!("超时 {timeout}s")
     };
-    let mut left = button_right(
-        frame,
-        settings,
-        timeout_label.as_str(),
-        !busy && app.active.is_some(),
-        false,
-        Click::Timeout,
-        hits,
-    );
+    let limit = app.view().map_or(query::LIMITS[0], |view| view.limit);
+    let limit = if inside.width < 42 {
+        format!("限 {limit} 行")
+    } else {
+        format!("上限 {limit} 行")
+    };
+    let mut settings = Vec::new();
     if mysql {
-        let limit = app.view().map_or(query::LIMITS[0], |view| view.limit);
-        let label = if inside.width < 42 {
-            format!("限 {limit} 行")
-        } else {
-            format!("上限 {limit} 行")
+        let checked = app.view().is_some_and(|view| view.autocommit);
+        let label = match (inside.width < 35, checked) {
+            (true, true) => "[x] 自动",
+            (true, false) => "[ ] 自动",
+            (false, true) => "[x] 自动提交",
+            (false, false) => "[ ] 自动提交",
         };
-        if left.width >= button_width(&label, Click::Limit.shortcut()) {
-            left = button_right(
-                frame,
-                left,
-                label.as_str(),
-                !busy,
-                false,
-                Click::Limit,
-                hits,
-            );
-        }
+        settings.push(ToolbarButton::new(
+            label,
+            Click::Autocommit,
+            app.transaction_available(),
+        ));
+        settings.push(ToolbarButton::new(
+            "清空",
+            Click::ClearEditor,
+            app.view().is_some_and(|view| !view.editor.is_empty()),
+        ));
     }
-    if left.width >= button_width("补全", Click::Complete.shortcut()) {
-        button(
-            frame,
-            left,
-            "补全",
-            app.active.is_some(),
-            false,
-            Click::Complete,
-            hits,
+    settings.push(ToolbarButton::new(
+        &timeout,
+        Click::Timeout,
+        !busy && app.active.is_some(),
+    ));
+    if mysql {
+        settings.push(ToolbarButton::new(&limit, Click::Limit, !busy));
+    }
+    settings.push(ToolbarButton::new(
+        "补全",
+        Click::Complete,
+        app.active.is_some(),
+    ));
+    let settings = toolbar_layout(inside.width, settings);
+
+    let show_context = inside.height >= execution_rows + 4;
+    let context_rows = u16::from(show_context);
+    let available = inside.height.saturating_sub(execution_rows + context_rows);
+    let settings_rows = toolbar_height(&settings).min(available.saturating_sub(2).max(1));
+    let [context, actions, input, controls] = Layout::vertical([
+        Constraint::Length(context_rows),
+        Constraint::Length(execution_rows),
+        Constraint::Min(1),
+        Constraint::Length(settings_rows),
+    ])
+    .areas(inside);
+    let context_width = usize::from(editor.width.saturating_sub(4));
+    let endpoint = editor_endpoint(app, context_width);
+    let title = if show_context {
+        title.to_owned()
+    } else if title.width() + endpoint.width() + 3 <= context_width {
+        format!("{title} | {endpoint}")
+    } else {
+        endpoint.clone()
+    };
+    frame.render_widget(panel(&title, false), editor);
+    if show_context {
+        frame.render_widget(
+            Line::styled(endpoint, Style::new().fg(Color::White)),
+            right_of(context, 1),
         );
     }
+    draw_toolbar(frame, actions, execution, hits);
+    draw_toolbar(frame, controls, settings, hits);
+    let divider = line_area(editor, editor.height - 1);
+    let grip = Rect::new(divider.x + (divider.width - 3) / 2, divider.y, 3, 1);
+    frame.render_widget(
+        Line::styled("[=]", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        grip,
+    );
+    hits.push((divider, Click::QueryDivider));
+
     let input_style = Style::default().fg(Color::White).bg(INPUT_BACKGROUND);
     let input_box = Block::default()
         .borders(if input.height >= 3 {
@@ -513,7 +570,7 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         } else {
             Borders::LEFT | Borders::RIGHT
         })
-        .border_type(BorderType::Rounded)
+        .border_set(ASCII_BORDER)
         .border_style(Style::default().fg(if focus == Focus::Editor { ACCENT } else { DIM }))
         .style(input_style)
         .padding(Padding::horizontal(1));
@@ -524,9 +581,9 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         view.editor.set_placeholder_style(Style::default().fg(DIM));
         view.editor
             .set_placeholder_text(if driver == Some(Driver::Redis) {
-                "输入 Redis 命令…"
+                "输入 Redis 命令..."
             } else {
-                "输入 SQL…"
+                "输入 SQL..."
             });
         view.editor.set_cursor_style(if focus == Focus::Editor {
             Style::default().add_modifier(Modifier::REVERSED)
@@ -549,7 +606,7 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
     if let Some(view) = app.view_mut() {
         draw_results(frame, view, results, focus == Focus::Results, !busy, hits);
     } else {
-        let border = panel("查询结果", focus == Focus::Results).border_set(RESULT_BORDER);
+        let border = panel("查询结果", focus == Focus::Results);
         let area = border.inner(results);
         frame.render_widget(border, results);
         frame.render_widget(Line::styled(default_status, Style::default().fg(DIM)), area);
@@ -569,7 +626,7 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         if completion.values.is_empty() {
             frame.render_widget(
                 Line::raw(if busy {
-                    "正在查找…"
+                    "正在查找..."
                 } else {
                     "没有匹配的候选"
                 }),
@@ -589,7 +646,7 @@ fn draw_query(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                 Style::default()
             };
             frame.render_widget(
-                Line::styled(query::preview(name, usize::from(line.width)), style),
+                Line::styled(query::cell_preview(name, usize::from(line.width)), style),
                 line,
             );
             hits.push((line, Click::Suggestion(index)));
@@ -604,7 +661,7 @@ fn result_summary(view: &View, width: u16) -> String {
     }
     let elapsed = result
         .elapsed_ms
-        .map_or_else(String::new, |ms| format!(" · {ms} ms"));
+        .map_or_else(String::new, |ms| format!(" | {ms} ms"));
     if result.grid.columns.is_empty() {
         return result
             .elapsed_ms
@@ -615,20 +672,20 @@ fn result_summary(view: &View, width: u16) -> String {
         .shown_total_rows()
         .map_or_else(|| "总数未知".into(), |total| format!("共 {total} 行"));
     let limit = if let Some(limit) = result.reached_default_limit {
-        format!(" · 达到默认上限 {limit} 行")
+        format!(" | 达到默认上限 {limit} 行")
     } else if result.truncated {
-        " · 结果已截断".into()
+        " | 结果已截断".into()
     } else {
         String::new()
     };
-    let full = format!("本页 {rows} 行 · {total}{elapsed}{limit}");
+    let full = format!("本页 {rows} 行 | {total}{elapsed}{limit}");
     let width = usize::from(width);
     if full.width() <= width {
         full
     } else if limit.is_empty() {
-        query::preview(&format!("{rows} 行 · {total}{elapsed}"), width)
+        query::cell_preview(&format!("{rows} 行 | {total}{elapsed}"), width)
     } else {
-        query::preview(&format!("{rows} 行{limit}{elapsed}"), width)
+        query::cell_preview(&format!("{rows} 行{limit}{elapsed}"), width)
     }
 }
 
@@ -642,7 +699,7 @@ fn draw_results(
 ) {
     let result = view.shown_result();
     let summary = result_summary(view, area.width.saturating_sub(4));
-    let border = panel(&summary, focused).border_set(RESULT_BORDER);
+    let border = panel(&summary, focused);
     let inside = border.inner(area);
     frame.render_widget(border, area);
     let edit_status = !result.edits.drafts.is_empty()
@@ -686,7 +743,7 @@ fn draw_results(
             .min((title.width() + 1) as u16);
         frame.render_widget(
             Line::styled(
-                query::preview(&title, usize::from(title_width)),
+                query::cell_preview(&title, usize::from(title_width)),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Rect {
@@ -751,9 +808,9 @@ fn draw_results(
             );
         }
         let mut label = if result.counting {
-            "正在计算总页数…".into()
+            "正在计算总页数...".into()
         } else if reading_results {
-            "仍在读取后续结果…".into()
+            "仍在读取后续结果...".into()
         } else {
             let (current, total) = if let Some(preview) = page {
                 (preview.pages.len(), preview.total_pages)
@@ -785,12 +842,12 @@ fn draw_results(
         };
         if result.truncated && result.reached_default_limit.is_none() {
             if !label.is_empty() {
-                label.push_str(" · ");
+                label.push_str(" | ");
             }
             label.push_str("结果已截断");
         }
         frame.render_widget(
-            Line::raw(query::preview(&label, usize::from(page_status.width))),
+            Line::raw(query::cell_preview(&label, usize::from(page_status.width))),
             page_status,
         );
     }
@@ -843,8 +900,8 @@ fn draw_results(
     } else if let Some(receipt) = &result.receipt {
         let summary = match receipt.state {
             ReceiptState::Complete => "执行成功",
-            ReceiptState::Pending => "写入成功 · 待提交",
-            ReceiptState::Committed => "写入成功 · 已提交",
+            ReceiptState::Pending => "写入成功 | 待提交",
+            ReceiptState::Committed => "写入成功 | 已提交",
             ReceiptState::RolledBack => "写入已回滚",
             ReceiptState::Unknown => "事务结果未知",
         };
@@ -882,7 +939,7 @@ fn draw_results(
         let message = if result_ready {
             "没有匹配的数据"
         } else {
-            "正在读取结果…"
+            "正在读取结果..."
         };
         frame.render_widget(Line::styled(message, Style::default().fg(DIM)), empty);
     } else if result_ready
@@ -928,7 +985,7 @@ fn draw_result_tabs(frame: &mut Frame, view: &View, mut area: Rect, hits: &mut H
         area = button_right(
             frame,
             area,
-            "›",
+            ">",
             end < tabs.len(),
             false,
             Click::ResultTab(end),
@@ -937,7 +994,7 @@ fn draw_result_tabs(frame: &mut Frame, view: &View, mut area: Rect, hits: &mut H
         area = button(
             frame,
             area,
-            "‹",
+            "<",
             start > 0,
             false,
             Click::ResultTab(start.saturating_sub(1)),
@@ -949,7 +1006,7 @@ fn draw_result_tabs(frame: &mut Frame, view: &View, mut area: Rect, hits: &mut H
         let label = format!(
             " {} {}{} ",
             index + 1,
-            query::preview(&tab.command, 8),
+            query::cell_preview(&tab.command, 8),
             if failed { " !" } else { "" }
         );
         let style = if index == selected {
@@ -1018,7 +1075,7 @@ fn draw_edit_status(
         };
         frame.render_widget(
             Line::styled(
-                query::preview(label, usize::from(status.width)),
+                query::cell_preview(label, usize::from(status.width)),
                 Style::default().fg(AMBER),
             ),
             status,
@@ -1092,7 +1149,7 @@ fn draw_edit_status(
     };
     frame.render_widget(
         Line::styled(
-            query::preview(&label, usize::from(status.width)),
+            query::cell_preview(&label, usize::from(status.width)),
             PENDING_CELL,
         ),
         status,
@@ -1163,7 +1220,7 @@ fn draw_result_grid_lines(frame: &mut Frame, inner: Rect, widths: &[u16], header
     let left = inner.x - 1;
     let runs: Vec<_> = widths
         .iter()
-        .map(|&width| RESULT_BORDER.horizontal_top.repeat(usize::from(width)))
+        .map(|&width| ASCII_BORDER.horizontal_top.repeat(usize::from(width)))
         .collect();
     let divider = format!("+{}+", runs.join("+"));
     let edges: Vec<_> = std::iter::once(left)
@@ -1181,7 +1238,7 @@ fn draw_result_grid_lines(frame: &mut Frame, inner: Rect, widths: &[u16], header
             buffer.set_string(left, y, &divider, RESULT_GRID_LINE);
         } else {
             for &x in &edges {
-                buffer.set_string(x, y, RESULT_BORDER.vertical_left, RESULT_GRID_LINE);
+                buffer.set_string(x, y, ASCII_BORDER.vertical_left, RESULT_GRID_LINE);
             }
         }
     }
@@ -1452,17 +1509,17 @@ fn draw_horizontal_scrollbar(
     };
     let thumb = track.thumb();
     let buffer = frame.buffer_mut();
-    let half = "▄";
+    let track_symbol = "-";
     buffer.set_string(
         track.area.x,
         area.y,
-        half.repeat(usize::from(track_width)),
+        track_symbol.repeat(usize::from(track_width)),
         Style::new().fg(INPUT_BACKGROUND),
     );
     buffer.set_string(
         thumb.x,
         thumb.y,
-        half.repeat(usize::from(thumb.width)),
+        "=".repeat(usize::from(thumb.width)),
         Style::new().fg(ACCENT),
     );
     hits.push((
@@ -1585,9 +1642,9 @@ fn render_modal(frame: &mut Frame, app: &App, modal: &mut Modal, hits: &mut Hits
                     .first()
                     .cloned()
                     .unwrap_or_else(|| format!("{}:{}", profile.host(), profile.port()));
-                let endpoint = format!("{} · {host}", profile.name);
+                let endpoint = format!("{} | {host}", profile.name);
                 frame.render_widget(
-                    Line::raw(query::preview(&endpoint, usize::from(area.width))),
+                    Line::raw(query::cell_preview(&endpoint, usize::from(area.width))),
                     line_area(area, 0),
                 );
                 let status = view.connection_status();
@@ -1606,12 +1663,12 @@ fn render_modal(frame: &mut Frame, app: &App, modal: &mut Modal, hits: &mut Hits
                     "读写模式"
                 };
                 let context = format!(
-                    "{} · {access} · {}",
+                    "{} | {access} | {}",
                     status.label(),
                     execution_database(profile, view)
                 );
                 frame.render_widget(
-                    Line::raw(query::preview(&context, usize::from(row.width))),
+                    Line::raw(query::cell_preview(&context, usize::from(row.width))),
                     row,
                 );
             }
@@ -1797,8 +1854,11 @@ fn draw_shortcuts(frame: &mut Frame, scroll: &mut u16, hits: &mut Hits) {
                     Span::raw(*action),
                 ]));
             } else {
-                lines.push(Line::styled(query::preview(key, width), key_style));
-                lines.push(Line::raw(query::preview(&format!("  {action}"), width)));
+                lines.push(Line::styled(query::cell_preview(key, width), key_style));
+                lines.push(Line::raw(query::cell_preview(
+                    &format!("  {action}"),
+                    width,
+                )));
             }
         }
     }
@@ -1806,7 +1866,7 @@ fn draw_shortcuts(frame: &mut Frame, scroll: &mut u16, hits: &mut Hits) {
     *scroll = (*scroll).min(max_scroll);
     frame.render_widget(Paragraph::new(lines).scroll((*scroll, 0)), list);
     if max_scroll > 0 {
-        frame.render_widget(Line::styled("↑↓ 滚动", Style::default().fg(DIM)), hint);
+        frame.render_widget(Line::styled("方向键滚动", Style::default().fg(DIM)), hint);
     }
 }
 
@@ -1862,7 +1922,7 @@ fn draw_form(frame: &mut Frame, form: &Form, busy: bool, hits: &mut Hits) {
         let label = format!(" {} ", field.label(form.profile.driver));
         frame.render_widget(
             Line::styled(
-                query::preview(&label, usize::from(label_width)),
+                query::cell_preview(&label, usize::from(label_width)),
                 label_style,
             ),
             Rect {
@@ -1898,16 +1958,9 @@ fn draw_form(frame: &mut Frame, form: &Form, busy: bool, hits: &mut Hits) {
         } else {
             if matches!(field, Field::Password) {
                 let label = if form.password_visible {
-                    "👁️ 隐藏"
+                    "隐藏"
                 } else {
-                    "👁️ 显示"
-                };
-                let label = if value_area.width
-                    >= button_width(label, Click::TogglePassword(index).shortcut()) + 4
-                {
-                    label
-                } else {
-                    "👁️"
+                    "显示"
                 };
                 if value_area.width
                     >= button_width(label, Click::TogglePassword(index).shortcut()) + 4
@@ -1927,7 +1980,7 @@ fn draw_form(frame: &mut Frame, form: &Form, busy: bool, hits: &mut Hits) {
         }
     }
     let message = if form.notice.is_empty() {
-        "Tab/↑↓ 选字段 · ←/→ 或空格切换选项"
+        "Tab 或上下键选字段 | 左右键或空格切换选项"
     } else {
         &form.notice
     };
@@ -1990,7 +2043,7 @@ fn draw_structure(
     hits: &mut Hits,
 ) {
     let title = format!(
-        "{} · {}结构",
+        "{} | {}结构",
         query::safe_text(&object.label(), false),
         if object.view { "视图" } else { "表" }
     );
@@ -2052,14 +2105,14 @@ fn meta_table(
     }
     let layout = column_layout(&widths[left..], area.width);
     let header = TableRow::new(columns.iter().skip(left).zip(&layout).map(|(name, width)| {
-        Cell::from(query::preview(name, usize::from(*width)))
+        Cell::from(query::cell_preview(name, usize::from(*width)))
             .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
     }));
     let capacity = usize::from(area.height.saturating_sub(1));
     let start = usize::from(scroll).min(rows.len().saturating_sub(capacity));
     let rows = rows.iter().skip(start).take(capacity).map(|row| {
         TableRow::new(row.iter().skip(left).zip(&layout).map(|(value, width)| {
-            query::preview(
+            query::cell_preview(
                 value.as_deref().filter(|s| !s.is_empty()).unwrap_or("—"),
                 usize::from(*width),
             )
@@ -2188,7 +2241,7 @@ fn draw_cell_editor(frame: &mut Frame, editor: &mut CellEditor, hits: &mut Hits)
     };
     frame.render_widget(
         Line::styled(
-            query::preview(&editor.kind, usize::from(kind.width)),
+            query::cell_preview(&editor.kind, usize::from(kind.width)),
             Style::default().fg(DIM),
         ),
         kind,
@@ -2196,7 +2249,7 @@ fn draw_cell_editor(frame: &mut Frame, editor: &mut CellEditor, hits: &mut Hits)
     draw_cell_input(frame, editor, body);
     frame.render_widget(
         Line::styled(
-            query::preview(&editor.error, usize::from(error.width)),
+            query::cell_preview(&editor.error, usize::from(error.width)),
             Style::default().fg(Color::Red),
         ),
         error,
@@ -2258,7 +2311,7 @@ fn draw_edit_review(
     *scroll = (*scroll).min(count.saturating_sub(page_size));
     let range = if count > page_size {
         format!(
-            "{}–{} / {count} · ↑↓ 浏览",
+            "{}-{} / {count} | 方向键浏览",
             *scroll + 1,
             *scroll + page_size
         )
@@ -2266,7 +2319,7 @@ fn draw_edit_review(
         format!("{count} 项修改")
     };
     frame.render_widget(
-        Line::raw(query::preview(&range, usize::from(summary.width))),
+        Line::raw(query::cell_preview(&range, usize::from(summary.width))),
         summary,
     );
     for (index, change) in result
@@ -2294,7 +2347,7 @@ fn draw_edit_review(
         );
         frame.render_widget(
             Line::styled(
-                query::preview(&field, usize::from(heading.width)),
+                query::cell_preview(&field, usize::from(heading.width)),
                 Style::default().fg(ACCENT),
             ),
             heading,
@@ -2344,10 +2397,10 @@ fn edit_field(target: &EditTarget, key: &Row, column: usize) -> String {
         label.push_str(&column.name);
     }
     for (column, value) in target.key_columns.iter().zip(key) {
-        label.push_str(" · ");
+        label.push_str(" | ");
         label.push_str(&column.name);
         label.push('=');
-        label.push_str(&query::preview(value.as_deref().unwrap_or("NULL"), 14));
+        label.push_str(&query::cell_preview(value.as_deref().unwrap_or("NULL"), 14));
     }
     label
 }
@@ -2359,9 +2412,9 @@ fn edit_value_preview(label: &str, value: Option<&str>, width: usize) -> String 
             .char_indices()
             .nth(width * 4 + 32)
             .map_or(text.len(), |(index, _)| index);
-        query::preview(&format!("{:?}", &text[..byte_end]), width)
+        query::cell_preview(&format!("{:?}", &text[..byte_end]), width)
     } else {
-        query::preview("NULL", width)
+        query::cell_preview("NULL", width)
     };
     format!("{label}{preview}")
 }
@@ -2388,7 +2441,7 @@ fn draw_edit_conflict(
         let field = edit_field(target, &change.key, change.column);
         frame.render_widget(
             Line::styled(
-                query::preview(&field, usize::from(heading.width)),
+                query::cell_preview(&field, usize::from(heading.width)),
                 Style::default().fg(ACCENT),
             ),
             heading,
@@ -2495,6 +2548,7 @@ fn dialog(frame: &mut Frame, width: u16, height: u16, title: &str, hits: &mut Hi
     frame.render_widget(Clear, area);
     let border = Block::default()
         .borders(Borders::ALL)
+        .border_set(ASCII_BORDER)
         .border_style(Style::default().fg(ACCENT));
     let inner = border.inner(area);
     frame.render_widget(border, area);
@@ -2503,7 +2557,7 @@ fn dialog(frame: &mut Frame, width: u16, height: u16, title: &str, hits: &mut Hi
     let left = button_right(frame, heading, "关闭", true, false, Click::Close, hits);
     frame.render_widget(
         Line::styled(
-            query::preview(title, usize::from(left.width)),
+            query::cell_preview(title, usize::from(left.width)),
             Style::default().add_modifier(Modifier::BOLD),
         ),
         left,
@@ -2569,23 +2623,26 @@ fn button<'a>(
     let width = button_width(label.text, shortcut).min(area.width);
     let block = Rect { width, ..area };
     let style = if !enabled {
-        Style::default().fg(DIM)
+        DISABLED_BUTTON
     } else if primary {
         SELECTED
     } else {
-        Style::default().fg(ACCENT).add_modifier(Modifier::REVERSED)
+        BUTTON
     };
+    let key_style = Style::new()
+        .fg(if enabled { ACCENT } else { DIM })
+        .add_modifier(Modifier::BOLD);
     let line = if !shortcut.is_empty() && usize::from(width) >= shortcut.width() + 4 {
-        let text = query::preview(label.text, usize::from(width) - shortcut.width() - 3);
+        let text = query::cell_preview(label.text, usize::from(width) - shortcut.width() - 3);
         Line::from(vec![
             Span::raw(format!(" {text} ")),
-            Span::styled(shortcut, Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(shortcut, key_style),
             Span::raw(" "),
         ])
         .style(style)
     } else {
         Line::styled(
-            query::preview(&format!(" {} ", label.text), usize::from(width)),
+            query::cell_preview(&format!(" {} ", label.text), usize::from(width)),
             style,
         )
     };
@@ -2781,7 +2838,7 @@ mod editor_tests {
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         assert!(!app.busy());
-        assert!(screen(&terminal).contains("○ mysql (10.1.2.3) 未连接"));
+        assert!(screen(&terminal).contains("mysql (10.1.2.3)    未连接"));
         let row = app
             .hits
             .iter()
@@ -2791,8 +2848,8 @@ mod editor_tests {
 
         app.view_mut().unwrap().browser_connected = true;
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        assert!(screen(&terminal).contains("◐ mysql (10.1.2.3) 仅浏览"));
-        assert!(screen(&terminal).contains("○ redis (2001:db8::1)"));
+        assert!(screen(&terminal).contains("mysql (10.1.2.3)    仅浏览"));
+        assert!(screen(&terminal).contains("redis"));
         assert!(
             app.hits
                 .iter()
@@ -2803,7 +2860,12 @@ mod editor_tests {
                 .iter()
                 .any(|(_, action)| matches!(action, Click::Run))
         );
-        assert_eq!(terminal.backend().buffer()[(row.x, row.y)].fg, AMBER);
+        let state_x = row.right() - 7;
+        assert_eq!(terminal.backend().buffer()[(state_x, row.y)].fg, AMBER);
+        assert_eq!(
+            terminal.backend().buffer()[(state_x, row.y)].bg,
+            SELECTION_BACKGROUND
+        );
 
         assert!(screen(&terminal).contains("重连 F4"));
         assert!(
@@ -2814,15 +2876,24 @@ mod editor_tests {
 
         app.view_mut().unwrap().connected = true;
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        assert!(screen(&terminal).contains("● mysql (10.1.2.3) 已连接"));
+        assert!(screen(&terminal).contains("mysql (10.1.2.3)    已连接"));
+        for focus in [Focus::Sidebar, Focus::Editor] {
+            app.focus = focus;
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let status = &terminal.backend().buffer()[(state_x, row.y)];
+            assert_eq!(status.fg, Color::Indexed(232));
+            assert_eq!(status.bg, Color::Indexed(255));
+            assert!(status.modifier.contains(Modifier::BOLD));
+        }
+        app.focus = Focus::Sidebar;
 
         app.view_mut().unwrap().browser_connected = false;
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        assert!(screen(&terminal).contains("◐ mysql (10.1.2.3) 仅执行"));
+        assert!(screen(&terminal).contains("mysql (10.1.2.3)    仅执行"));
 
         app.view_mut().unwrap().connected = false;
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        assert!(screen(&terminal).contains("○ mysql (10.1.2.3) 未连接"));
+        assert!(screen(&terminal).contains("mysql (10.1.2.3)    未连接"));
     }
 
     #[test]
@@ -2853,12 +2924,12 @@ mod editor_tests {
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let shown = screen(&terminal);
         let offsets = [
-            "◐ mysql 仅浏览",
-            "  ├─ ▾ mysql",
-            "  │  ├─ events",
-            "  │  └─ users",
-            "  └─ ▸ reporting",
-            "○ other 未连接",
+            " mysql          仅浏览",
+            "  +- - mysql",
+            "  |  +- events",
+            "  |  `- users",
+            "  `- + reporting",
+            " other          未连接",
         ]
         .map(|text| {
             shown
@@ -2874,8 +2945,8 @@ mod editor_tests {
             KeyModifiers::NONE,
         )));
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        assert!(screen(&terminal).contains("  ├─ ▸ mysql"));
-        assert!(!screen(&terminal).contains("  │  ├─ events"));
+        assert!(screen(&terminal).contains("  +- + mysql"));
+        assert!(!screen(&terminal).contains("  |  +- events"));
     }
 
     #[test]
@@ -2898,8 +2969,8 @@ mod editor_tests {
         press(&mut app, KeyCode::F(12));
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let shown = screen(&terminal);
-        assert!(shown.contains("mysql · db.example:3306"));
-        assert!(shown.contains("已连接 · 客户端只读 · 库 reporting"));
+        assert!(shown.contains("mysql | db.example:3306"));
+        assert!(shown.contains("已连接 | 客户端只读 | 库 reporting"));
         assert!(shown.contains("编辑连接 F3"));
         press(&mut app, KeyCode::Char('1'));
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
@@ -2957,9 +3028,9 @@ mod editor_tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let shown = screen(&terminal);
-        assert!(shown.contains("库 reporting · mysql"));
+        assert!(shown.contains("库 reporting | mysql"));
         assert!(shown.contains("执行选区 F5"));
-        assert!(shown.contains("本页 1 行 · 共 136 行 · 84 ms"));
+        assert!(shown.contains("本页 1 行 | 共 136 行 | 84 ms"));
 
         let view = app.view_mut().unwrap();
         view.result.truncated = true;
@@ -3071,7 +3142,7 @@ mod editor_tests {
         );
         let thumb = track.thumb();
         assert_eq!(thumb.height, 1);
-        assert_eq!(buffer[(thumb.x, thumb.y)].symbol(), "▄");
+        assert_eq!(buffer[(thumb.x, thumb.y)].symbol(), "=");
         assert_eq!(buffer[(thumb.x, thumb.y)].fg, ACCENT);
         assert_ne!(buffer[(thumb.x, thumb.y)].bg, ACCENT);
         let send_mouse = |app: &mut App, kind, column, row| {
@@ -3525,7 +3596,7 @@ mod editor_tests {
         assert!(!screen(&terminal).contains("second_value"));
         assert_eq!(
             terminal.backend().buffer()[(first.x, first.y)].bg,
-            Color::Cyan
+            SELECTION_BACKGROUND
         );
 
         app.on_event(Event::Key(KeyEvent::new(
@@ -3551,7 +3622,7 @@ mod editor_tests {
         let shown = screen(&terminal);
         assert!(shown.contains("Database") && shown.contains('中') && shown.contains('文'));
         assert!(shown.contains("第 1 / 1 页"));
-        assert!(shown.contains("本页 2 行 · 共 2 行"));
+        assert!(shown.contains("本页 2 行 | 共 2 行"));
         let first_cell = app
             .hits
             .iter()
@@ -3602,7 +3673,7 @@ mod editor_tests {
             state: ReceiptState::Pending,
         });
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        assert!(screen(&terminal).contains("写入成功 · 待提交"));
+        assert!(screen(&terminal).contains("写入成功 | 待提交"));
         assert!(
             app.hits
                 .iter()
@@ -3639,7 +3710,7 @@ mod editor_tests {
             .find(|(_, action)| matches!(action, Click::Editor))
             .unwrap();
         let screen = terminal.backend().buffer();
-        assert_eq!(screen[(input.x, input.y)].symbol(), "╭");
+        assert_eq!(screen[(input.x, input.y)].symbol(), "+");
         assert_eq!(screen[(input.x, input.y)].fg, ACCENT);
         assert_eq!(screen[(input.x + 2, input.y + 1)].symbol(), "S");
         assert_eq!(screen[(input.x + 2, input.y + 1)].bg, Color::Indexed(236));
@@ -3663,5 +3734,46 @@ mod editor_tests {
             compact.backend().buffer()[(input.x + 2, input.y)].symbol(),
             "S"
         );
+    }
+
+    #[test]
+    fn query_actions_wrap_without_clipping_labels_or_coloring_the_top_bar() {
+        let mut app = test_app();
+        app.focus = Focus::Editor;
+        let view = app.view_mut().unwrap();
+        view.connected = true;
+        view.browser_connected = true;
+        view.editor.insert_str("SELECT '中文';");
+
+        for width in [32, 66, 100] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let shown = screen(&terminal);
+            assert!(shown.contains("执行脚本 F5"));
+            assert!(shown.contains("执行当前语句 Shift+F5"));
+            assert!(shown.contains("清空 Alt+K"));
+            assert!(shown.contains("SELECT '中文';"));
+
+            let rect = |predicate: fn(&Click) -> bool| {
+                app.hits
+                    .iter()
+                    .find_map(|(rect, click)| predicate(click).then_some(*rect))
+                    .unwrap()
+            };
+            let run = rect(|click| matches!(click, Click::Run));
+            let statement = rect(|click| matches!(click, Click::RunStatement));
+            let sql = rect(|click| matches!(click, Click::Editor));
+            let clear = rect(|click| matches!(click, Click::ClearEditor));
+            assert_eq!(run.y == statement.y, width == 100);
+            assert!(run.y < sql.y && statement.y < sql.y && clear.y >= sql.bottom());
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(10, 0)].bg, Color::Reset);
+            assert_eq!(buffer[(run.x + 1, run.y)].bg, SELECTION_BACKGROUND);
+            assert_eq!(
+                buffer[(statement.x + 1, statement.y)].bg,
+                Color::Indexed(238)
+            );
+            assert_eq!(buffer[(sql.x, sql.y)].symbol(), "+");
+        }
     }
 }
